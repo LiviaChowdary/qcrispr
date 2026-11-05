@@ -1569,3 +1569,94 @@ def test_the_sequence_loader_agrees_with_the_tabular_loader_on_row_counts(tmp_pa
         assert guides.shape[0] == len(tabular[0]), f"row counts differ at rate {rate}"
         assert labels.tolist() == tabular[1].tolist()
         assert len(names) == 2
+
+
+# ------------------------------------------------------- ranking surrogate math
+
+
+def test_batch_positive_probability_matches_the_closed_form():
+    """The number that justified stratified sampling, pinned.
+
+    Cellular training is 2,467 positives in 5,620,919 rows, so a batch of
+    1024 contains one about 36% of the time and two thirds of steps carry no
+    positive signal. Stage one is 1:21 and does not have this problem, which
+    is why only stage two was changed.
+    """
+    from qcrispr.deep import batch_positive_probability
+
+    assert batch_positive_probability(5_620_919, 2_467, 1024) == pytest.approx(
+        1.0 - (1.0 - 2_467 / 5_620_919) ** 1024
+    )
+    assert batch_positive_probability(5_620_919, 2_467, 1024) == pytest.approx(
+        0.362, abs=0.001
+    )
+    # Stage one's imbalance is mild enough that every batch has positives.
+    assert batch_positive_probability(1_459_214, 67_805, 1024) > 0.999
+    # Degenerate inputs must not divide by zero.
+    assert batch_positive_probability(0, 0, 32) == 0.0
+    assert batch_positive_probability(100, 100, 1) == pytest.approx(1.0)
+
+
+def test_pairwise_ranking_loss_is_logistic_on_score_differences():
+    torch = pytest.importorskip("torch")
+    from qcrispr.deep import pairwise_ranking_loss
+
+    # All scores tied: every pair contributes softplus(0) = log 2.
+    tied = pairwise_ranking_loss(torch.zeros(7), 3)
+    assert float(tied) == pytest.approx(float(np.log(2.0)), abs=1e-6)
+
+    # A correct ranking with a wide margin costs almost nothing; inverting it
+    # costs the margin itself.
+    scores = torch.tensor([5.0, 5.0, 5.0, -5.0, -5.0, -5.0, -5.0])
+    assert float(pairwise_ranking_loss(scores, 3)) < 1e-3
+    assert float(pairwise_ranking_loss(-scores, 3)) == pytest.approx(10.0, abs=1e-3)
+
+
+def test_hard_negative_mining_concentrates_on_negatives_that_outrank():
+    """Why mining exists: AP is damaged only by negatives ranked above.
+
+    AP = (1/P) * sum of precision at each positive's rank, so a negative
+    scoring below every positive costs nothing. Averaging over all pairs
+    dilutes the one that matters, which is the difference between an AUC
+    surrogate and an AP surrogate.
+    """
+    torch = pytest.importorskip("torch")
+    from qcrispr.deep import pairwise_ranking_loss
+
+    # One positive at 1.0; three harmless negatives and one that outranks it.
+    scores = torch.tensor([1.0, 0.0, 0.1, 0.2, 9.0])
+    all_pairs = float(pairwise_ranking_loss(scores, 1, hard_negatives=0))
+    hardest = float(pairwise_ranking_loss(scores, 1, hard_negatives=1))
+    assert hardest > all_pairs
+    assert hardest == pytest.approx(8.0, abs=1e-3)
+    # Asking for more negatives than exist is the plain surrogate, not an error.
+    assert pairwise_ranking_loss(scores, 1, hard_negatives=99) == pytest.approx(
+        all_pairs
+    )
+
+
+def test_ranking_loss_gradients_push_the_two_classes_apart():
+    torch = pytest.importorskip("torch")
+    from qcrispr.deep import pairwise_ranking_loss
+
+    scores = torch.zeros(7, requires_grad=True)
+    pairwise_ranking_loss(scores, 3).backward()
+    assert bool((scores.grad[:3] < 0).all()), "positives should be pushed up"
+    assert bool((scores.grad[3:] > 0).all()), "negatives should be pushed down"
+
+
+def test_stratified_batches_hold_the_requested_composition():
+    from qcrispr.deep import stratified_batches
+
+    labels = np.zeros(10_000, dtype=np.int8)
+    labels[:37] = 1  # fewer positives than one batch asks for
+    rng = np.random.default_rng(0)
+    batches = list(stratified_batches(labels, 8, 64, rng, steps=4))
+    assert len(batches) == 4
+    for index in batches:
+        assert index.size == 72
+        assert labels[index][:8].sum() == 8
+        assert labels[index][8:].sum() == 0
+    # Negatives are drawn without replacement inside a batch.
+    for index in batches:
+        assert np.unique(index[8:]).size == 64

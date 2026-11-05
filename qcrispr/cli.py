@@ -803,7 +803,15 @@ def cmd_deep(args) -> None:
     both training sources throughout.
     """
     from .data import guides_in_csv
-    from .deep import build_model, load_pairs, pick_device, predict, train
+    from .deep import (
+        batch_positive_probability,
+        build_model,
+        load_pairs,
+        pick_device,
+        predict,
+        train,
+        train_ranking,
+    )
     from .evaluate import average_precision, bootstrap_average_precision, guide_folds
 
     device = pick_device(args.device)
@@ -869,19 +877,46 @@ def cmd_deep(args) -> None:
         validation=validation,
     )
 
-    print("\nstage two, cellular, lower learning rate")
-    model, val_score = train(
-        model,
-        cell_g[fit],
-        cell_t[fit],
-        cell_y[fit],
-        device,
-        epochs=args.finetune_epochs,
-        batch_size=args.batch_size,
-        learning_rate=args.learning_rate * args.finetune_lr_scale,
-        seed=args.seed,
-        validation=validation,
+    # Stage one keeps BCE because its imbalance is 1:21, so a batch of 1024
+    # contains a positive essentially always. Stage two is 1:2278, where the
+    # same batch contains one only 36% of the time, so two thirds of its
+    # steps would carry no positive signal at all.
+    fit_rate = batch_positive_probability(
+        int(fit.sum()), int(cell_y[fit].sum()), args.batch_size
     )
+    print(
+        f"\nstage two, cellular. A uniform batch of {args.batch_size} would "
+        f"contain a positive {fit_rate:.1%} of the time."
+    )
+    if args.loss == "rank":
+        model, val_score = train_ranking(
+            model,
+            cell_g[fit],
+            cell_t[fit],
+            cell_y[fit],
+            device,
+            steps=args.steps,
+            n_pos=args.batch_positives,
+            n_neg=args.batch_size - args.batch_positives,
+            hard_negatives=args.hard_negatives,
+            learning_rate=args.learning_rate * args.finetune_lr_scale,
+            seed=args.seed,
+            validation=validation,
+            eval_every=args.eval_every,
+        )
+    else:
+        model, val_score = train(
+            model,
+            cell_g[fit],
+            cell_t[fit],
+            cell_y[fit],
+            device,
+            epochs=args.finetune_epochs,
+            batch_size=args.batch_size,
+            learning_rate=args.learning_rate * args.finetune_lr_scale,
+            seed=args.seed,
+            validation=validation,
+        )
     print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
 
     print("\nreading the benchmark, once")
@@ -1479,6 +1514,32 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument(
         "--finetune-lr-scale", dest="finetune_lr_scale", type=float, default=0.2
     )
+    dp.add_argument(
+        "--loss",
+        choices=("rank", "bce"),
+        default="rank",
+        help=(
+            "stage-two objective. 'rank' is a pairwise logistic surrogate on "
+            "stratified batches, which matches AUPR being a ranking "
+            "functional; 'bce' is pointwise and is what the first run used"
+        ),
+    )
+    dp.add_argument("--steps", type=int, default=600, help="stage-two steps when loss=rank")
+    dp.add_argument(
+        "--batch-positives", dest="batch_positives", type=int, default=64
+    )
+    dp.add_argument(
+        "--hard-negatives",
+        dest="hard_negatives",
+        type=int,
+        default=128,
+        help=(
+            "keep only this many highest-scoring negatives per batch. AP is "
+            "damaged only by negatives outranking a positive, so mining moves "
+            "the surrogate towards the metric; 0 gives the plain AUC surrogate"
+        ),
+    )
+    dp.add_argument("--eval-every", dest="eval_every", type=int, default=100)
     dp.add_argument("--width", type=int, default=128)
     dp.add_argument("--dropout", type=float, default=0.2)
     dp.add_argument("--splits", type=int, default=4)

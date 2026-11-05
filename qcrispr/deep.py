@@ -323,3 +323,145 @@ def train(
         model.load_state_dict(best_state)
         log(f"  restored best epoch, val AUPR {best_score:.4f}")
     return model, best_score
+
+
+def batch_positive_probability(n_rows: int, n_positives: int, batch_size: int) -> float:
+    """Chance a uniform batch contains at least one positive.
+
+    Worth computing rather than assuming. Cellular training here is 2,467
+    positives in 5,620,919 rows, so a batch of 1024 holds 0.449 positives on
+    average and misses entirely about 64% of the time. Those steps can only
+    push scores down: they carry no information about what cutting looks like,
+    so roughly two thirds of the compute does nothing but reinforce the prior.
+    """
+    rate = n_positives / max(1, n_rows)
+    return float(1.0 - (1.0 - rate) ** batch_size)
+
+
+def stratified_batches(labels: np.ndarray, n_pos: int, n_neg: int, rng, steps: int):
+    """Yield index arrays holding exactly n_pos positives and n_neg negatives.
+
+    Uniform sampling at this imbalance wastes most steps. Fixing the per-batch
+    composition makes every step carry positive signal, which changes the
+    effective sample size of the whole run rather than the architecture.
+
+    Positives are drawn with replacement because there are only a few thousand
+    of them and a pass that used each once would be over in two steps.
+    """
+    pos_index = np.flatnonzero(labels == 1)
+    neg_index = np.flatnonzero(labels == 0)
+    for _ in range(steps):
+        yield np.concatenate(
+            [
+                rng.choice(pos_index, size=n_pos, replace=True),
+                rng.choice(neg_index, size=n_neg, replace=False),
+            ]
+        )
+
+
+def pairwise_ranking_loss(scores, n_pos: int, hard_negatives: int = 0):
+    """Logistic loss over (positive, negative) score differences.
+
+    Average precision decomposes as
+
+        AP = (1/P) * sum over positives of precision at that positive's rank
+
+    so a positive is damaged only by negatives ranked above it. A pointwise
+    loss weights all negatives alike and a plain pairwise loss weights all
+    P*N pairs alike, while AP puts almost all its mass on the few negatives
+    that outrank a positive. `hard_negatives` restricts each batch to its
+    highest-scoring negatives, which moves the surrogate towards the quantity
+    actually being measured.
+
+    With hard_negatives at 0 this is the usual AUC surrogate, which is the
+    right thing to compare against rather than assume.
+    """
+    import torch
+    import torch.nn.functional as functional
+
+    positive = scores[:n_pos]
+    negative = scores[n_pos:]
+    if hard_negatives and hard_negatives < negative.numel():
+        negative = torch.topk(negative, hard_negatives).values
+    # softplus(neg - pos) is log(1 + exp(-(pos - neg))), summed over all pairs.
+    return functional.softplus(negative[None, :] - positive[:, None]).mean()
+
+
+def train_ranking(
+    model,
+    guides,
+    targets,
+    labels,
+    device,
+    *,
+    steps: int = 600,
+    n_pos: int = 64,
+    n_neg: int = 960,
+    hard_negatives: int = 128,
+    learning_rate: float = 1e-3,
+    seed: int = 0,
+    validation: tuple | None = None,
+    eval_every: int = 100,
+    log=print,
+):
+    """Train on a ranking surrogate with stratified batches.
+
+    Progress is measured in optimiser steps rather than epochs, because an
+    epoch is not a meaningful unit once batches are drawn by class: positives
+    are sampled with replacement and negatives are not exhausted.
+    """
+    import torch
+
+    from .evaluate import average_precision
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    n_rows = guides.shape[0]
+    positives = int(labels.sum())
+    log(
+        f"  {positives:,} positives in {n_rows:,} rows; a uniform batch of "
+        f"{n_pos + n_neg} would contain one "
+        f"{batch_positive_probability(n_rows, positives, n_pos + n_neg):.1%} "
+        f"of the time, stratified batches contain {n_pos}"
+    )
+    if hard_negatives:
+        log(f"  hard-negative mining: top {hard_negatives} of {n_neg} per batch")
+
+    model = model.to(device)
+    optimiser = torch.optim.Adam(model.parameters(), lr=learning_rate)
+
+    best_score = -np.inf
+    best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    running = 0.0
+    for step, index in enumerate(
+        stratified_batches(labels, n_pos, n_neg, rng, steps), 1
+    ):
+        model.train()
+        x = torch.from_numpy(to_channels(guides[index], targets[index])).to(device)
+        optimiser.zero_grad()
+        loss = pairwise_ranking_loss(model(x), n_pos, hard_negatives)
+        loss.backward()
+        optimiser.step()
+        running += float(loss.detach())
+
+        if step % eval_every == 0 or step == steps:
+            message = f"  step {step}/{steps}  loss {running / eval_every:.5f}"
+            running = 0.0
+            if validation is not None:
+                v_guides, v_targets, v_labels = validation
+                score = average_precision(
+                    v_labels, predict(model, v_guides, v_targets, device)
+                )
+                message += f"  val AUPR {score:.4f}"
+                if score > best_score:
+                    best_score = score
+                    best_state = {
+                        k: v.detach().clone() for k, v in model.state_dict().items()
+                    }
+                    message += "  *"
+            log(message)
+
+    if validation is not None:
+        model.load_state_dict(best_state)
+        log(f"  restored best step, val AUPR {best_score:.4f}")
+    return model, best_score
