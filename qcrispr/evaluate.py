@@ -111,6 +111,50 @@ def bootstrap_average_precision(
     return point, float(low), float(high)
 
 
+def bootstrap_paired_difference(
+    labels: np.ndarray,
+    baseline: np.ndarray,
+    candidate: np.ndarray,
+    n_boot: int = 500,
+    seed: int = 0,
+    alpha: float = 0.05,
+) -> tuple[float, float, float, float]:
+    """Bootstrap the AUPR difference between two models on the same sites.
+
+    Comparing two separately computed intervals is the wrong test and it is
+    the one that is easy to reach for. With 100 positives each interval spans
+    roughly 0.18, so almost any pair of models produces overlapping intervals
+    and the comparison answers nothing.
+
+    Resampling the sites once per replicate and scoring both models on that
+    same resample keeps the comparison paired. The two scores then move
+    together, their shared sampling noise cancels in the difference, and the
+    interval on the difference is much narrower than either model's own.
+
+    Returns (difference, low, high, fraction of replicates where the candidate
+    wins). The last number is one-sided evidence, not a p-value from a named
+    test, and it is bounded below by 1/n_boot.
+    """
+    point = average_precision(labels, candidate) - average_precision(
+        labels, baseline
+    )
+    rng = np.random.default_rng(seed)
+    n = labels.size
+    draws: list[float] = []
+    for _ in range(n_boot):
+        index = rng.integers(0, n, size=n)
+        resampled = labels[index]
+        first = average_precision(resampled, baseline[index])
+        second = average_precision(resampled, candidate[index])
+        if np.isfinite(first) and np.isfinite(second):
+            draws.append(second - first)
+    if not draws:
+        return point, float("nan"), float("nan"), float("nan")
+    low, high = np.percentile(draws, [100 * alpha / 2, 100 * (1 - alpha / 2)])
+    wins = float(np.mean(np.asarray(draws) > 0.0))
+    return point, float(low), float(high), wins
+
+
 def _rankdata(values: np.ndarray) -> np.ndarray:
     order = np.argsort(values, kind="mergesort")
     ranks = np.empty(values.size, dtype=np.float64)

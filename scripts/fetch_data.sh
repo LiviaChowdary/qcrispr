@@ -5,7 +5,7 @@
 # this: the CFD scoring tables are licensed for academic and non-profit use
 # only, and this script fetches them on your behalf, not on its own authority.
 #
-# Total download is roughly 1.1 GB, expanding to about 2.2 GB on disk.
+# Total download is roughly 1.1 GB, expanding to about 3.6 GB on disk.
 #
 #   bash scripts/fetch_data.sh
 #
@@ -61,10 +61,17 @@ echo "$OID  $EXT/crispr_bulge/datasets.zip" | shasum -a 256 -c -
 
 echo
 echo "== 4/4 extracting the tables the benchmarks use =="
+# The benchmark, the biochemical training set, and the six cellular assays
+# the fine-tuning stage pools. Expands to about 3.6 GB.
 unzip -o -q "$EXT/crispr_bulge/datasets.zip" \
   "datasets/Refined_TrueOT.csv" \
   "datasets/CHANGEseq/include_on_targets/CHANGEseq_CR_Lazzarotto_2020_dataset.csv" \
   "datasets/FullGUIDEseq/include_on_targets/FullGUIDEseq_CR_Lazzarotto_2020_dataset.csv" \
+  "datasets/GUIDEseq/include_on_targets/GUIDEseq_CR_Lazzarotto_2020_dataset.csv" \
+  "datasets/NewGUIDEseq/include_on_targets/NewGUIDEseq_CR_Lazzarotto_2020_dataset.csv" \
+  "datasets/Tsai_2015_GUIDE_seq.csv" \
+  "datasets/Chen_2017_GUIDE_seq.csv" \
+  "datasets/Listgarten_2018_GUIDE_seq.csv" \
   -d "$EXT/crispr_bulge"
 
 echo

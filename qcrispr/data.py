@@ -31,6 +31,7 @@ it is a parameter here and is reported with the results.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -235,7 +236,7 @@ def load_aligned_csv(
     max_rows: int | None = None,
     exclude_guides: set[str] | None = None,
 ) -> tuple[list, np.ndarray, np.ndarray, np.ndarray, int]:
-    """Read a gapped-alignment CSV into alignment records plus labels.
+    """Read one gapped-alignment CSV into alignment records plus labels.
 
     `threshold` converts a read count into a binary label; pass None when the
     file already carries 0/1 labels.
@@ -253,6 +254,57 @@ def load_aligned_csv(
 
     Returns (records, labels, bulge counts, guide ids, skipped rows).
     """
+    return load_aligned_csvs(
+        [path],
+        label_column,
+        threshold=threshold,
+        negative_rate=negative_rate,
+        seed=seed,
+        max_rows=max_rows,
+        exclude_guides=exclude_guides,
+        dedupe=False,
+    )
+
+
+def load_aligned_csvs(
+    paths: Sequence[str | Path],
+    label_column: str,
+    threshold: float | None = None,
+    negative_rate: float = 1.0,
+    seed: int = 0,
+    max_rows: int | None = None,
+    exclude_guides: set[str] | None = None,
+    dedupe: bool = True,
+    stats: dict | None = None,
+) -> tuple[list, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Pool several gapped-alignment CSVs into one training set.
+
+    The cellular assays overlap. Every row of the GUIDEseq panel reappears in
+    FullGUIDEseq, so pooling the two without a check would weight 2.1M sites
+    twice for no reason beyond one file being a superset of the other.
+
+    A row is identified by its guide, its genomic position and its alignment.
+    Dropping any part of that is wrong in a way worth stating, because the
+    obvious shorter keys both fail: position alone merges the several
+    alignments one locus can have, and alignment alone merges distinct
+    positions that share a 23nt sequence, of which FullGUIDEseq has 775,499
+    rows. The full key collides zero times inside a single file, which is the
+    property that makes deduplication safe to leave on.
+
+    Deduplication keeps the strongest label rather than the first one seen. A
+    site detected in one study and missed in another is evidence that it cuts;
+    taking whichever file was read first would let file order decide the label.
+    Positions are kept, so the record is the one already stored and only its
+    label is raised.
+
+    One random stream and one guide index are shared across the files, and the
+    duplicate check runs after the subsampling draw, so a single-path call
+    consumes the same stream and returns the same rows as before this function
+    existed. `stats`, when given, is filled with the duplicate and upgrade
+    counts, which belong in the caller's log rather than in the return type.
+
+    Returns (records, labels, bulge counts, guide ids, skipped rows).
+    """
     import csv
 
     rng = np.random.default_rng(seed)
@@ -261,37 +313,105 @@ def load_aligned_csv(
     bulges: list[int] = []
     guide_ids: list[int] = []
     guide_index: dict[str, int] = {}
+    position: dict[tuple, int] = {}
+    dropped: set[tuple] = set()
     skipped = 0
+    duplicates = 0
+    upgraded = 0
 
-    with open(path, newline="") as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            if max_rows is not None and len(records) >= max_rows:
-                break
-            if exclude_guides and row["sgRNA"] in exclude_guides:
-                continue
-            raw = row.get(label_column)
-            if raw is None or raw == "":
-                skipped += 1
-                continue
-            value = float(raw)
-            label = int(value > threshold) if threshold is not None else int(value)
-            if label == 0 and negative_rate < 1.0 and rng.random() >= negative_rate:
-                continue
+    for path in paths:
+        if max_rows is not None and len(records) >= max_rows:
+            break
+        with open(path, newline="") as handle:
+            reader = csv.DictReader(handle)
+            for row in reader:
+                if max_rows is not None and len(records) >= max_rows:
+                    break
+                if exclude_guides and row["sgRNA"] in exclude_guides:
+                    continue
+                raw = row.get(label_column)
+                if raw is None or raw == "":
+                    skipped += 1
+                    continue
+                value = float(raw)
+                label = int(value > threshold) if threshold is not None else int(value)
 
-            parsed = parse_alignment(row["Align.sgRNA"], row["Align.off-target"])
-            if parsed is None:
-                skipped += 1
-                continue
-            spacer, mismatches, pam, kind, first_bulge, n_bulges = parsed
+                # Duplicate check BEFORE the subsampling draw. The other order
+                # is subtly wrong: a site in k files would get k independent
+                # draws and so enter with probability 1-(1-rate)^k instead of
+                # rate, which over-represents sites several groups happened to
+                # report. Because the key never collides inside one file, a
+                # single-path call skips nothing here and consumes the random
+                # stream exactly as it did before, which the equivalence test
+                # pins.
+                if dedupe:
+                    # Locus and alignment together. Locus alone is wrong
+                    # because one position can be aligned to the guide in
+                    # several ways, and alignment alone is wrong because a
+                    # 23nt sequence recurs across the genome: in
+                    # FullGUIDEseq, 115,230 sequence keys cover 775,499 rows
+                    # at entirely distinct positions, and collapsing those
+                    # discards real sites. The pair collides zero times
+                    # within either file tested and still finds all
+                    # 2,120,340 GUIDEseq rows inside FullGUIDEseq.
+                    key = (
+                        row["sgRNA"],
+                        row["chrom"],
+                        row["Align.chromStart"],
+                        row["Align.strand"],
+                        row["Align.sgRNA"],
+                        row["Align.off-target"],
+                    )
+                    seen_at = position.get(key)
+                    if seen_at is not None:
+                        duplicates += 1
+                        if label > labels[seen_at]:
+                            labels[seen_at] = label
+                            upgraded += 1
+                        continue
+                    if key in dropped:
+                        # Considered once already and dropped by subsampling.
+                        # Remembering that is the point: without it the next
+                        # file draws for the same site again, which is the
+                        # multiple-draws problem the ordering was meant to fix.
+                        duplicates += 1
+                        if label == 0:
+                            continue
+                        # A later study reports reads where the first saw none.
+                        # Positives are never subsampled, so this one is kept.
+                        dropped.discard(key)
 
-            guide = row["sgRNA"]
-            if guide not in guide_index:
-                guide_index[guide] = len(guide_index)
-            records.append((spacer, mismatches, pam, kind, first_bulge, n_bulges))
-            labels.append(label)
-            bulges.append(n_bulges)
-            guide_ids.append(guide_index[guide])
+                if label == 0 and negative_rate < 1.0 and rng.random() >= negative_rate:
+                    if dedupe:
+                        dropped.add(key)
+                    continue
+
+                parsed = parse_alignment(row["Align.sgRNA"], row["Align.off-target"])
+                if parsed is None:
+                    skipped += 1
+                    continue
+                spacer, mismatches, pam, kind, first_bulge, n_bulges = parsed
+
+                guide = row["sgRNA"]
+                if guide not in guide_index:
+                    guide_index[guide] = len(guide_index)
+                if dedupe:
+                    position[key] = len(records)
+                records.append((spacer, mismatches, pam, kind, first_bulge, n_bulges))
+                labels.append(label)
+                bulges.append(n_bulges)
+                guide_ids.append(guide_index[guide])
+
+    if stats is not None:
+        stats["duplicates"] = duplicates
+        stats["upgraded"] = upgraded
+        stats["guides"] = len(guide_index)
+        # In index order, so stats["guide_names"][guide_ids[i]] is row i's
+        # guide. Cross-fitting needs to line guides up across two separate
+        # calls, and the integer ids are only meaningful within one call.
+        stats["guide_names"] = [
+            g for g, _ in sorted(guide_index.items(), key=lambda kv: kv[1])
+        ]
 
     return (
         records,

@@ -1063,3 +1063,315 @@ def test_phase_rescaling_is_recorded():
     result = qaoa(qubo, p=1, restarts=1, seed=0)
     assert result.extra["phase_scale"] > 1.0
     assert result.name == "qaoa_x"
+
+
+# ---------------------------------------------------------------- pooled CSVs
+
+ALIGNED_HEADER = (
+    "sgRNA,chrom,SiteWindow,Align.strand,Align.chromStart,Align.chromEnd,"
+    "Align.off-target,Align.sgRNA,Align.#Mismatches,Align.#Bulges,reads"
+)
+GUIDE_A = "GACCCCCTCCACCCCGCCTCNGG"
+GUIDE_B = "GAACACAAAGCATAGACTGCNGG"
+
+
+def _aligned_row(
+    guide: str,
+    site: str,
+    reads: float,
+    aligned_guide: str | None = None,
+    chrom: str = "chr1",
+    start: int = 1000,
+):
+    """One row in the gapped-alignment CSV format every measured file uses."""
+    return ",".join(
+        [
+            guide,
+            chrom,
+            "N" * 73,
+            "+",
+            str(start),
+            str(start + 23),
+            site,
+            aligned_guide or guide,
+            "3",
+            "0",
+            str(reads),
+        ]
+    )
+
+
+def _write_aligned(path: Path, rows: list[str]) -> Path:
+    path.write_text("\n".join([ALIGNED_HEADER, *rows]) + "\n")
+    return path
+
+
+def test_pooling_one_file_matches_the_single_file_loader(tmp_path):
+    """A one-path pool must be byte-identical to the original loader.
+
+    The published numbers came from load_aligned_csv, so if pooling perturbs
+    the random stream or the row order it silently invalidates them.
+    """
+    from qcrispr.data import load_aligned_csv, load_aligned_csvs
+
+    rows = [
+        _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", r)
+        for r in (0.0, 5.0, 0.0, 300.0, 0.0, 0.0, 12.0)
+    ]
+    path = _write_aligned(tmp_path / "one.csv", rows)
+
+    single = load_aligned_csv(path, "reads", threshold=0.0, negative_rate=0.4, seed=3)
+    pooled = load_aligned_csvs(
+        [path], "reads", threshold=0.0, negative_rate=0.4, seed=3, dedupe=False
+    )
+    assert single[0] == pooled[0]
+    assert np.array_equal(single[1], pooled[1])
+    assert np.array_equal(single[2], pooled[2])
+    assert np.array_equal(single[3], pooled[3])
+    assert single[4] == pooled[4]
+
+
+def test_duplicate_sites_across_files_are_counted_once(tmp_path):
+    from qcrispr.data import load_aligned_csvs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    first = _write_aligned(tmp_path / "a.csv", [_aligned_row(GUIDE_A, site, 40.0)])
+    second = _write_aligned(tmp_path / "b.csv", [_aligned_row(GUIDE_A, site, 40.0)])
+
+    stats: dict = {}
+    records, labels, _, guide_ids, _ = load_aligned_csvs(
+        [first, second], "reads", threshold=0.0, stats=stats
+    )
+    assert len(records) == 1
+    assert stats["duplicates"] == 1
+    assert stats["upgraded"] == 0
+    assert stats["guides"] == 1
+    assert labels.tolist() == [1]
+    assert guide_ids.tolist() == [0]
+
+
+def test_a_site_detected_by_the_second_study_is_labelled_active(tmp_path):
+    """Dedup keeps the strongest label, not the first one read.
+
+    One group missing a site is weaker evidence than another group finding it,
+    and first-wins would let file order decide the label.
+    """
+    from qcrispr.data import load_aligned_csvs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    missed = _write_aligned(tmp_path / "missed.csv", [_aligned_row(GUIDE_A, site, 0.0)])
+    found = _write_aligned(tmp_path / "found.csv", [_aligned_row(GUIDE_A, site, 90.0)])
+
+    stats: dict = {}
+    _, labels, _, _, _ = load_aligned_csvs(
+        [missed, found], "reads", threshold=0.0, stats=stats
+    )
+    assert labels.tolist() == [1]
+    assert stats["upgraded"] == 1
+
+    # And the reverse order must reach the same label, or file order decides it.
+    _, reversed_labels, _, _, _ = load_aligned_csvs(
+        [found, missed], "reads", threshold=0.0
+    )
+    assert reversed_labels.tolist() == [1]
+
+
+def test_pooling_shares_one_guide_index_across_files(tmp_path):
+    from qcrispr.data import load_aligned_csvs
+
+    first = _write_aligned(
+        tmp_path / "a.csv",
+        [
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 40.0),
+            _aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 4.0),
+        ],
+    )
+    second = _write_aligned(
+        tmp_path / "b.csv",
+        [_aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCTGG", 7.0)],
+    )
+
+    stats: dict = {}
+    _, _, _, guide_ids, _ = load_aligned_csvs(
+        [first, second], "reads", threshold=0.0, stats=stats
+    )
+    assert stats["guides"] == 2
+    # The third row is guide A again, so it must reuse A's id rather than
+    # restarting the index per file.
+    assert guide_ids.tolist() == [0, 1, 0]
+
+
+def test_excluded_guides_are_dropped_from_every_pooled_file(tmp_path):
+    """Leakage control has to hold across the pool, not just the first file."""
+    from qcrispr.data import load_aligned_csvs
+
+    first = _write_aligned(
+        tmp_path / "a.csv", [_aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 40.0)]
+    )
+    second = _write_aligned(
+        tmp_path / "b.csv", [_aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 4.0)]
+    )
+
+    records, _, _, _, _ = load_aligned_csvs(
+        [first, second], "reads", threshold=0.0, exclude_guides={GUIDE_B}
+    )
+    assert len(records) == 1
+
+
+# ------------------------------------------------------- paired model comparison
+
+
+def test_paired_difference_is_exactly_zero_for_identical_scores():
+    from qcrispr.evaluate import bootstrap_paired_difference
+
+    rng = np.random.default_rng(0)
+    labels = (rng.random(2000) < 0.03).astype(np.int8)
+    scores = rng.random(2000)
+    diff, low, high, wins = bootstrap_paired_difference(
+        labels, scores, scores.copy(), n_boot=200, seed=1
+    )
+    assert diff == 0.0
+    assert low == 0.0 and high == 0.0
+    assert wins == 0.0
+
+
+def test_paired_difference_clears_zero_when_one_model_is_better():
+    """The point of pairing: a real gain shows even when intervals overlap.
+
+    Each model's own bootstrap interval is wide at this positive count. The
+    paired interval must still exclude zero, or the statistic cannot detect
+    anything this benchmark is likely to produce.
+    """
+    from qcrispr.evaluate import bootstrap_average_precision, bootstrap_paired_difference
+
+    rng = np.random.default_rng(3)
+    labels = (rng.random(4000) < 0.02).astype(np.int8)
+    noise = rng.random(4000)
+    weak = noise + labels * 0.30
+    strong = noise + labels * 0.45
+
+    _, weak_low, weak_high = bootstrap_average_precision(
+        labels, weak, n_boot=200, seed=1
+    )
+    _, strong_low, strong_high = bootstrap_average_precision(
+        labels, strong, n_boot=200, seed=1
+    )
+    # The separate intervals overlap, which is the situation that makes the
+    # unpaired comparison useless.
+    assert strong_low < weak_high
+
+    diff, low, _, wins = bootstrap_paired_difference(
+        labels, weak, strong, n_boot=200, seed=1
+    )
+    assert diff > 0
+    assert low > 0, "paired interval should exclude zero where unpaired cannot"
+    assert wins > 0.95
+
+
+def test_the_same_sequence_at_two_positions_is_two_sites(tmp_path):
+    """Deduplication must not merge distinct loci that share a sequence.
+
+    A 23nt sequence recurs across the genome. In FullGUIDEseq, 115,230
+    sequence keys cover 775,499 rows sitting at entirely distinct positions,
+    and keying on the alignment alone threw away three quarters of a million
+    real sites. It also moved the published benchmark by 0.03, which is how
+    the bug was caught.
+    """
+    from qcrispr.data import load_aligned_csvs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    path = _write_aligned(
+        tmp_path / "repeats.csv",
+        [
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr1", start=1000),
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr1", start=500000),
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr7", start=1000),
+        ],
+    )
+
+    stats: dict = {}
+    records, _, _, _, _ = load_aligned_csvs(
+        [path], "reads", threshold=0.0, dedupe=True, stats=stats
+    )
+    assert len(records) == 3
+    assert stats["duplicates"] == 0
+
+
+def test_the_same_position_with_two_alignments_is_two_rows(tmp_path):
+    """One locus can be aligned to the guide in more than one way.
+
+    Keying on position alone merged those readings, which is the other half of
+    the same bug: 266,402 rows of FullGUIDEseq share a position with another
+    row while describing a different alignment.
+    """
+    from qcrispr.data import load_aligned_csvs
+
+    path = _write_aligned(
+        tmp_path / "alignments.csv",
+        [
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 0.0),
+            # The same position read as a DNA bulge instead: the off-target
+            # carries one extra base and the guide takes a gap, exactly as the
+            # measured files encode it.
+            _aligned_row(
+                GUIDE_A,
+                "GACCCTGTCCACCCCACCTCAAGG",
+                0.0,
+                aligned_guide="GACCCCCTCCACCCCGCCTC-NGG",
+            ),
+        ],
+    )
+
+    stats: dict = {}
+    records, _, _, _, _ = load_aligned_csvs(
+        [path], "reads", threshold=0.0, dedupe=True, stats=stats
+    )
+    assert len(records) == 2
+    assert stats["duplicates"] == 0
+
+
+def test_a_site_dropped_by_subsampling_is_not_redrawn_in_the_next_file(tmp_path):
+    """Subsampling must see each site once, not once per file that lists it.
+
+    With independent draws per file, a site in k files enters with probability
+    1-(1-rate)^k instead of rate, so the negatives drift towards whatever
+    several groups happened to report. GUIDEseq is entirely contained in
+    FullGUIDEseq, so pooling those two is exactly this case.
+    """
+    from qcrispr.data import load_aligned_csvs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    first = _write_aligned(tmp_path / "a.csv", [_aligned_row(GUIDE_A, site, 0.0)])
+    second = _write_aligned(tmp_path / "b.csv", [_aligned_row(GUIDE_A, site, 0.0)])
+
+    stats: dict = {}
+    records, _, _, _, _ = load_aligned_csvs(
+        [first, second],
+        "reads",
+        threshold=0.0,
+        negative_rate=0.0,
+        dedupe=True,
+        stats=stats,
+    )
+    assert records == []
+    assert stats["duplicates"] == 1, "the second file re-drew a dropped site"
+
+
+def test_a_positive_reading_survives_a_site_dropped_as_a_negative(tmp_path):
+    """Remembering a dropped site must not discard later evidence of cutting.
+
+    The first file reports no reads and subsampling drops the row. The second
+    reports reads. Positives are never subsampled, so the site has to come
+    back rather than stay suppressed by the earlier draw.
+    """
+    from qcrispr.data import load_aligned_csvs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    missed = _write_aligned(tmp_path / "a.csv", [_aligned_row(GUIDE_A, site, 0.0)])
+    found = _write_aligned(tmp_path / "b.csv", [_aligned_row(GUIDE_A, site, 50.0)])
+
+    records, labels, _, _, _ = load_aligned_csvs(
+        [missed, found], "reads", threshold=0.0, negative_rate=0.0, dedupe=True
+    )
+    assert len(records) == 1
+    assert labels.tolist() == [1]

@@ -1,0 +1,7 @@
+dataset	guides	shared_with_benchmark	rows	rows_excluded
+FullGUIDEseq	78	6	3271049	236583
+GUIDEseq	58	6	2120340	236583
+NewGUIDEseq	20	0	1150709	0
+Tsai_2015	10	0	1935209	0
+Chen_2017	6	0	1741648	0
+Listgarten_2018	23	0	579095	0

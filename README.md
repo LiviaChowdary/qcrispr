@@ -11,7 +11,9 @@ excluded: AUPR 0.4274, bootstrap interval [0.341, 0.522]. That is above the
 <=0.237 ceiling reported for every prior published tool, and short of the
 0.535 held by the transfer-learning model that defines the state of the art.
 On bulge-containing sites, 0.2445 [0.112, 0.427] against <=0.045 for prior
-tools.
+tools. Pooling five further cellular assays into the fine-tuning stage does
+not reliably improve on this, which took three attempts to establish and is
+the more interesting result.
 
 **The quantum solver does not earn its place.** Across eight instances a
 swap-neighbourhood annealer is exactly optimal on all of them in 1.2 s, while
@@ -328,18 +330,136 @@ Removing training data raised every score, which is backwards. The bootstrap
 below explains why that was not worth celebrating: with 100 positives the
 intervals are wide enough that an 0.08 shift is not clearly a real effect.
 
+### Which cellular data survives that exclusion
+
+The archive carries six cellular assays, not one. Running the same guide check
+over all of them, with `scripts/leakage_audit.py`:
+
+| dataset | guides | shared with benchmark | rows | rows excluded |
+|---|---|---|---|---|
+| FullGUIDEseq, Lazzarotto 2020 | 78 | 6 | 3,271,049 | 236,583 |
+| GUIDEseq, Lazzarotto 2020 | 58 | 6 | 2,120,340 | 236,583 |
+| NewGUIDEseq, Lazzarotto 2020 | 20 | 0 | 1,150,709 | 0 |
+| Tsai 2015 | 10 | 0 | 1,935,209 | 0 |
+| Chen 2017 | 6 | 0 | 1,741,648 | 0 |
+| Listgarten 2018 | 23 | 0 | 579,095 | 0 |
+
+The leak is confined to the Lazzarotto panels. Tsai 2015, Chen 2017 and
+Listgarten 2018 share no guide with the benchmark, so every row they contribute
+is usable without weakening the held-out claim.
+
+Pooling all six takes the fine-tuning set from 78 guides to 114, of which 108
+survive exclusion. Four of the ten benchmark guides appear in no cellular file
+at all, and no quantity of training data reaches those.
+
 ### Transfer learning is the whole gap
 
 Training on a biochemical assay and testing on a cellular one asks the model
 to cross a distribution shift. The fix is the one the published work uses:
-train on CHANGE-seq, then fine-tune on cellular GUIDE-seq, here by feeding the
-biochemical model's score to a second model trained on 903,340 cellular rows
-from 72 guides. All ten benchmark guides are excluded from both sources.
+train on CHANGE-seq, then fine-tune on cellular data, here by feeding the
+biochemical model's score to a second model trained on the cellular rows. All
+ten benchmark guides are excluded from every source.
 
 That single change moved the full benchmark from 0.2878 to 0.4274, which
 dwarfs every feature-engineering gain in this repo. The within-assay advantage
 really does not survive the assay shift, and no amount of better features
 substitutes for training on the readout you will be scored on.
+
+Pooling all six cellular assays instead of one is the obvious next move, and
+it does not work. Deduplicated correctly, the pool is 1,594,471 rows across
+108 guides against 903,340 rows across 72, with the same 2,467 active sites,
+and the benchmark goes from 0.4274 to 0.4543.
+
+### Did pooling help? A paired bootstrap says no
+
+Two models, two intervals, [0.341, 0.522] and [0.358, 0.555]. They overlap
+almost entirely, and that overlap is not the test. Both models scored the same
+351,483 sites, so the sites can be resampled once per replicate and both
+models rescored on that resample. Their shared sampling noise cancels in the
+difference, and the interval on the difference is much narrower than either
+model's own:
+
+| subset | one assay | six pooled | paired difference | replicates favouring the pool |
+|---|---|---|---|---|
+| all | 0.4274 | 0.4543 | +0.0269 [-0.0270, +0.0809] | 80.8% |
+| bulge only | 0.2445 | 0.2171 | -0.0274 [-0.1371, +0.0720] | 29.2% |
+| mismatch only | 0.4989 | 0.5414 | +0.0424 [-0.0341, +0.1181] | 87.6% |
+
+Every interval contains zero. Pooling is not established, and on bulge sites
+the point estimate moves the wrong way. Reproduce it with `qcrispr compare`,
+which takes the two saved prediction files and needs no retraining.
+
+### How this nearly became a false claim
+
+An earlier version of this pooling code reported 0.5008 and a paired
+difference of +0.0734 [+0.0129, +0.1335], clearing zero at 99.0%. That number
+was an artifact of two bugs in the deduplication, and the sequence is worth
+recording because the statistics did not catch either one.
+
+The first was the key. A row is a guide, a genomic position and an alignment.
+Keying on the alignment alone looks reasonable and is badly wrong, because a
+23nt sequence recurs across the genome: in FullGUIDEseq 115,230 sequence keys
+cover 775,499 rows at entirely distinct positions, and merging them deletes
+real sites. Keying on position alone is also wrong, since one position can be
+aligned to the guide in several ways and 266,402 rows of that file share a
+position while describing a different alignment. The full key collides zero
+times inside either file tested and still finds all 2,120,340 GUIDEseq rows
+inside FullGUIDEseq. The wrong key was caught by re-running the published
+single-assay number and getting 0.3958 instead of 0.4274.
+
+The second was ordering. Negative subsampling ran before the duplicate check,
+independently per file, so a site listed in k files entered with probability
+1-(1-rate)^k instead of rate. That inflated the pooled negative set to
+2,518,636 rows and skewed it towards sites several groups happened to report.
+Fixing the order dropped the pool to 1,594,471 rows and the result to 0.4543,
+at which point the paired difference stopped clearing zero.
+
+So the apparent gain came from a biased negative set, not from the extra
+assays. The paired bootstrap was working correctly throughout; it was
+answering a question about two models, one of which had been trained on
+quietly corrupted data. A narrow interval is not a defence against a bug
+upstream of it.
+
+### The stage-one feature was scoring its own training guides
+
+Stage two takes stage one's score as an input feature. Stage one trains on
+CHANGE-seq, stage two on cellular GUIDE-seq, and those two files share guides:
+all 72 of them, once the benchmark guides are excluded. So the feature stage
+two was fitting against was an in-sample prediction, more reliable during
+fitting than it can be on the benchmark, where every guide is unseen. Stage two
+learned to trust it accordingly.
+
+This is stacking leakage, not test-set leakage. Benchmark guides are held out
+of both sources throughout, so no reported number was inflated by it. An
+optimistic feature during training is expected to cost accuracy rather than add
+it, which is what makes the direction of the fix a prediction worth checking.
+
+`--crossfit 4` refits stage one four times, holding out each fold of cellular
+guides, and scores each fold's rows only with the model that never saw them.
+Rows whose guide stage one never saw keep the full model's score, since they
+were already out-of-sample.
+
+| subset | in-sample feature | cross-fitted | paired difference | replicates favouring cross-fit |
+|---|---|---|---|---|
+| all | 0.4274 | 0.4597 | +0.0324 [-0.0147, +0.0767] | 90.4% |
+| bulge only | 0.2445 | 0.1787 | -0.0657 [-0.1535, +0.0081] | 4.8% |
+| mismatch only | 0.4989 | **0.5745** | **+0.0755 [+0.0223, +0.1358]** | 99.6% |
+
+On mismatch-only sites the difference clears zero at 99.6%, which makes this
+the only intervention in this repository that produces an established gain
+rather than a suggestive one. The direction matched the prediction, which is
+weak evidence that the mechanism is the one described.
+
+Bulge sites move the other way, and by enough to notice: 95.2% of replicates
+prefer the leaky feature there. One explanation fits both halves. Bulge rows
+are a minority of each guide's sites, so a stage-one model refitted without a
+fold of guides produces a noisier score for them, and a noisy feature is worse
+than an optimistic one. That is a hypothesis, not a finding. It predicts that
+the gap should shrink as the number of folds falls, which is a cheap thing to
+test and has not been tested here.
+
+Because the two subsets pull in opposite directions, the all-sites difference
+does not clear zero, and `--crossfit` is therefore off by default.
 
 ### What the intervals establish, and what they do not
 
@@ -385,26 +505,34 @@ retraining.
 
 ## What is not done
 
-The genome is synthetic. The next real step is CHANGE-seq: 110 guides and
-202,043 measured off-target sites, GEO `GSE149295` and BioProject
-`PRJNA625995`, with a tidied version at `OrensteinLab/SysEvalOffTarget`. Until
-then every number here describes a toy.
+The selection experiments run on a synthetic genome, and that is deliberate
+rather than pending. Set-level selection only has something to optimise when
+candidate guides share off-target loci, so the generator in `sequence.py`
+plants those collisions where a real 120kb window would give none. Those
+instances test the encoding and the solvers. They say nothing about biology.
+Every off-target number in this README comes from measured data: CHANGE-seq
+for training, 110 guides and 202,043 measured sites at GEO `GSE149295`, and
+refined TrueOT for testing.
 
 The on-target score is a crude proxy, three design rules in a trig function,
 not a trained model. `pip install rs3` gives Rule Set 3 and is maintained.
 
-Bulge scoring is a placeholder. CFD has no bulge term and none exists;
-`BULGE_PENALTY = 0.3` makes bulge sites cost something rather than scoring as
-perfect matches. It is fitted to nothing. Bulge-capable predictors reach about
-0.045 AUPR on bulge-only subsets, so nobody scores these well. What matters is
-that the sites are found.
+Bulge scoring in the hand-written model is a placeholder. CFD has no bulge
+term and none exists, so `BULGE_PENALTY = 0.3` makes a bulge site cost
+something rather than scoring as a perfect match. It is fitted to nothing. The
+learned model does better, 0.2445 against 0.0293 for CFD on bulge-only sites,
+but 27 active sites cannot separate that from the 0.213 of a model built for
+bulges. Finding the sites is the part this repository settles.
 
 The QAOA ceiling is 18 qubits of exact statevector, so candidates are
 pre-filtered by a linear score before the quantum solver sees them. Any guide
 dropped there is invisible no matter how good the optimisation is. The
 classical solvers never need that filter.
 
-No claim here is validated against measured cleavage. The scores are unitless.
+No label here was measured in this lab. All of them come from published
+assays, and a biochemical assay disagrees with a cellular one often enough
+that the transfer stage exists to absorb the difference. The selection scores
+remain unitless.
 
 ## Tests
 

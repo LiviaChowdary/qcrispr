@@ -209,6 +209,91 @@ def cmd_evaluate(args) -> None:
     print(f"\nwrote {args.out}")
 
 
+def _make_stage(objective: str, max_iter: int, min_samples_leaf: int, seed: int):
+    """A stage estimator plus the function that reads a ranking out of it.
+
+    The labels are binary, so squared error fits the conditional mean and log
+    loss fits the conditional probability. Both produce a ranking, and at an
+    imbalance near 1:3,500 it is not obvious which ranks better. That is a
+    question for the paired bootstrap, not for taste, so both are selectable
+    and the default is the one the published numbers used.
+    """
+    from sklearn.ensemble import (
+        HistGradientBoostingClassifier,
+        HistGradientBoostingRegressor,
+    )
+
+    common = dict(
+        max_iter=max_iter,
+        learning_rate=0.1,
+        max_leaf_nodes=63,
+        min_samples_leaf=min_samples_leaf,
+        l2_regularization=1.0,
+        random_state=seed,
+    )
+    if objective == "logloss":
+        return (
+            HistGradientBoostingClassifier(**common),
+            lambda fitted, x: fitted.predict_proba(x)[:, 1],
+        )
+    return HistGradientBoostingRegressor(**common), lambda fitted, x: fitted.predict(x)
+
+
+def _crossfit_stage_one(
+    x_train,
+    y_train,
+    train_guides,
+    x_ft,
+    ft_guides,
+    full_scores,
+    n_folds: int,
+    objective: str,
+    max_iter: int,
+    seed: int,
+):
+    """Out-of-fold stage-one scores for the cellular rows.
+
+    Stage two takes stage one's score as an input feature. In the single-assay
+    configuration stage one has already trained on all 72 of stage two's
+    guides, so that feature is an in-sample prediction: it looks more reliable
+    while stage two is fitting than it will be on the benchmark, where every
+    guide is unseen. Stage two then learns to trust it more than it deserves.
+
+    This is ordinary stacking leakage and the fix is the ordinary one. Each
+    shared guide is assigned a fold, stage one is refitted without that fold's
+    guides, and only that fold's cellular rows are scored with it, so no row
+    is ever scored by a model that trained on its guide. Rows whose guide
+    stage one never saw are already out-of-sample and keep the full model's
+    score.
+
+    Note this is not test-set leakage. Benchmark guides are excluded from both
+    sources throughout, so the reported number was never inflated by it. An
+    optimistic feature during training is expected to cost accuracy at test
+    time rather than add it.
+    """
+    from .evaluate import guide_folds
+
+    out = full_scores.copy()
+    shared = sorted(set(ft_guides.tolist()) & set(train_guides.tolist()))
+    if not shared or n_folds < 2:
+        return out
+
+    print(f"  cross-fitting the stage-one feature over {len(shared)} shared "
+          f"guides in {n_folds} folds")
+    for fold_index, fold in enumerate(guide_folds(len(shared), n_folds, seed), 1):
+        held = [shared[i] for i in fold]
+        ft_mask = np.isin(ft_guides, held)
+        if not ft_mask.any():
+            continue
+        train_mask = ~np.isin(train_guides, held)
+        estimator, score_fn = _make_stage(objective, max_iter, 50, seed)
+        estimator.fit(x_train[train_mask], y_train[train_mask].astype(np.float64))
+        out[ft_mask] = score_fn(estimator, x_ft[ft_mask])
+        print(f"    fold {fold_index}: held out {len(held)} guides, "
+              f"rescored {int(ft_mask.sum()):,} cellular rows")
+    return out
+
+
 def cmd_trueot(args) -> None:
     """Train on CHANGE-seq with bulges, test on the refined TrueOT benchmark.
 
@@ -217,9 +302,7 @@ def cmd_trueot(args) -> None:
     transfer is the honest test, because in-vitro and in-cell readouts are
     different distributions.
     """
-    from sklearn.ensemble import HistGradientBoostingRegressor
-
-    from .data import guides_in_csv, load_aligned_csv
+    from .data import guides_in_csv, load_aligned_csv, load_aligned_csvs
     from .evaluate import average_precision, bootstrap_average_precision
     from .features import alignment_feature_names, features_from_alignments
 
@@ -250,13 +333,16 @@ def cmd_trueot(args) -> None:
     )
 
     print(f"\nloading training set (keeping {args.negative_rate:.0%} of negatives)")
-    train_records, y_train, train_bulges, _, skipped = load_aligned_csv(
-        args.train,
+    train_stats: dict = {}
+    train_records, y_train, train_bulges, train_guide_ids, skipped = load_aligned_csvs(
+        [args.train],
         "reads",
         threshold=args.threshold,
         negative_rate=args.negative_rate,
         seed=args.seed,
         exclude_guides=excluded or None,
+        dedupe=False,
+        stats=train_stats,
     )
     print(
         f"  {len(train_records):,} rows, {int(y_train.sum()):,} active, "
@@ -277,17 +363,10 @@ def cmd_trueot(args) -> None:
     x_test = features_from_alignments(test_records, model, extended=extended)
     cfd_test = x_test[:, names.index("cfd")].astype(np.float64)
 
-    print("training")
-    regressor = HistGradientBoostingRegressor(
-        max_iter=args.max_iter,
-        learning_rate=0.1,
-        max_leaf_nodes=63,
-        min_samples_leaf=50,
-        l2_regularization=1.0,
-        random_state=args.seed,
-    )
+    print(f"training stage one ({args.objective})")
+    regressor, score = _make_stage(args.objective, args.max_iter, 50, args.seed)
     regressor.fit(x_train, y_train.astype(np.float64))
-    predictions = regressor.predict(x_test)
+    predictions = score(regressor, x_test)
 
     if args.finetune:
         # Two-stage transfer. Stage one learns from a biochemical assay, which
@@ -296,39 +375,64 @@ def cmd_trueot(args) -> None:
         # distribution shift between in-vitro and in-cell readouts is the
         # single largest gap between this pipeline and the published state of
         # the art, and training on one assay alone cannot close it.
-        from .data import load_aligned_csv as _load
-
-        print(f"\nfine-tuning on cellular data: {Path(args.finetune).name}")
-        ft_records, y_ft, ft_bulges, _, ft_skipped = _load(
+        names_shown = ", ".join(Path(f).name for f in args.finetune)
+        # Stage two gets its own negative rate. One shared rate confounds the
+        # two stages: raising it to ask whether stage two wants more negatives
+        # also quadruples stage one's training set.
+        ft_rate = (
+            args.negative_rate
+            if args.finetune_negative_rate is None
+            else args.finetune_negative_rate
+        )
+        print(f"\nfine-tuning on cellular data: {names_shown}")
+        print(f"  keeping {ft_rate:.0%} of cellular negatives")
+        ft_stats: dict = {}
+        ft_records, y_ft, ft_bulges, ft_guide_ids, ft_skipped = load_aligned_csvs(
             args.finetune,
             "reads",
             threshold=args.finetune_threshold,
-            negative_rate=args.negative_rate,
+            negative_rate=ft_rate,
             seed=args.seed,
             exclude_guides=excluded or None,
+            dedupe=True,
+            stats=ft_stats,
         )
         print(
             f"  {len(ft_records):,} rows, {int(y_ft.sum()):,} active "
             f"(reads>{args.finetune_threshold:g}), "
             f"{int((ft_bulges > 0).sum()):,} with bulges, {ft_skipped:,} skipped"
         )
+        print(
+            f"  {ft_stats['guides']} distinct guides, "
+            f"{ft_stats['duplicates']:,} duplicate sites dropped, "
+            f"{ft_stats['upgraded']:,} labels raised by a second study"
+        )
         x_ft = features_from_alignments(ft_records, model, extended=extended)
+        stage_one_on_ft = score(regressor, x_ft)
+        if args.crossfit:
+            stage_one_on_ft = _crossfit_stage_one(
+                x_train,
+                y_train,
+                np.asarray(train_stats["guide_names"])[train_guide_ids],
+                x_ft,
+                np.asarray(ft_stats["guide_names"])[ft_guide_ids],
+                stage_one_on_ft,
+                args.crossfit,
+                args.objective,
+                args.max_iter,
+                args.seed,
+            )
         x_ft_stacked = np.hstack(
-            [x_ft, regressor.predict(x_ft)[:, None].astype(np.float32)]
+            [x_ft, stage_one_on_ft[:, None].astype(np.float32)]
         )
         x_test_stacked = np.hstack(
             [x_test, predictions[:, None].astype(np.float32)]
         )
-        stage_two = HistGradientBoostingRegressor(
-            max_iter=args.max_iter,
-            learning_rate=0.1,
-            max_leaf_nodes=63,
-            min_samples_leaf=20,
-            l2_regularization=1.0,
-            random_state=args.seed,
+        stage_two, score_two = _make_stage(
+            args.objective, args.max_iter, 20, args.seed
         )
         stage_two.fit(x_ft_stacked, y_ft.astype(np.float64))
-        predictions = stage_two.predict(x_test_stacked)
+        predictions = score_two(stage_two, x_test_stacked)
 
     subsets = {
         "all": np.ones(len(y_test), dtype=bool),
@@ -361,7 +465,12 @@ def cmd_trueot(args) -> None:
 
     # Keep the predictions so this benchmark can be re-analysed without
     # retraining: a question about the metric should not cost a training run.
-    predictions_path = Path(args.out).with_name("trueot_predictions.npz")
+    # Named after the result table rather than fixed, because every variant
+    # used to write one file and overwrite the last one. Two variants scored on
+    # the same test set can be compared by a paired bootstrap, which is far
+    # more sensitive than asking whether their separate intervals overlap, and
+    # that comparison needs both prediction vectors to still exist.
+    predictions_path = Path(args.out).with_suffix(".predictions.npz")
     predictions_path.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(
         predictions_path,
@@ -385,6 +494,77 @@ def cmd_trueot(args) -> None:
         for name, n, active, cfd_score, model_score in rows:
             handle.write(f"{name}\t{n}\t{active}\t{cfd_score:.6f}\t{model_score:.6f}\n")
     print(f"\nwrote {out}")
+
+
+def cmd_compare(args) -> None:
+    """Paired bootstrap between two saved prediction vectors.
+
+    Two models scored on the same 351,483 sites, each with its own bootstrap
+    interval spanning roughly 0.18, will almost always produce overlapping
+    intervals. That overlap is not evidence of a tie. Resampling the sites once
+    and rescoring both models on that resample cancels the shared noise, and
+    the interval on the difference answers the question the overlapping
+    intervals cannot.
+    """
+    from .evaluate import average_precision, bootstrap_paired_difference
+
+    baseline = np.load(args.baseline)
+    candidate = np.load(args.candidate)
+
+    if not np.array_equal(baseline["labels"], candidate["labels"]):
+        raise SystemExit(
+            "these runs were scored on different test rows, so a paired "
+            "comparison would be meaningless"
+        )
+    labels = baseline["labels"]
+    bulges = baseline["bulges"]
+    a = baseline["predictions"].astype(np.float64)
+    b = candidate["predictions"].astype(np.float64)
+
+    print(f"baseline:  {Path(args.baseline).name}")
+    print(f"candidate: {Path(args.candidate).name}")
+    print(f"{len(labels):,} sites, {int(labels.sum()):,} active\n")
+
+    subsets = {
+        "all": np.ones(labels.size, dtype=bool),
+        "bulge only": bulges > 0,
+        "mismatch only": bulges == 0,
+    }
+    print(
+        f"{'subset':>14}  {'active':>7}  {'baseline':>9}  {'candidate':>9}  "
+        f"{'paired difference':>26}  {'wins':>6}"
+    )
+    rows = []
+    for name, mask in subsets.items():
+        if labels[mask].sum() == 0:
+            continue
+        first = average_precision(labels[mask], a[mask])
+        second = average_precision(labels[mask], b[mask])
+        diff, low, high, wins = bootstrap_paired_difference(
+            labels[mask], a[mask], b[mask], n_boot=args.bootstrap, seed=args.seed
+        )
+        verdict = "clears zero" if low > 0 else "contains zero"
+        print(
+            f"{name:>14}  {int(labels[mask].sum()):7d}  {first:9.4f}  "
+            f"{second:9.4f}  {diff:+.4f} [{low:+.4f},{high:+.4f}]  {wins:6.1%}"
+            f"  {verdict}"
+        )
+        rows.append((name, int(labels[mask].sum()), first, second, diff, low, high, wins))
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w") as handle:
+            handle.write(
+                "subset\tn_active\tbaseline_aupr\tcandidate_aupr\t"
+                "difference\tlow\thigh\twin_fraction\n"
+            )
+            for row in rows:
+                handle.write(
+                    f"{row[0]}\t{row[1]}\t{row[2]:.6f}\t{row[3]:.6f}\t"
+                    f"{row[4]:.6f}\t{row[5]:.6f}\t{row[6]:.6f}\t{row[7]:.4f}\n"
+                )
+        print(f"\nwrote {out}")
 
 
 def cmd_bulges(args) -> None:
@@ -852,8 +1032,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t.add_argument(
         "--finetune",
+        nargs="+",
         default=None,
-        help="cellular assay CSV to fine-tune on after biochemical training",
+        metavar="CSV",
+        help=(
+            "one or more cellular assay CSVs to fine-tune on after "
+            "biochemical training; duplicate sites across files are dropped"
+        ),
     )
     t.add_argument(
         "--finetune-threshold",
@@ -863,8 +1048,48 @@ def build_parser() -> argparse.ArgumentParser:
         help="activity threshold for the fine-tuning set (GUIDE-seq uses >0)",
     )
     t.add_argument("--bootstrap", type=int, default=500)
+    t.add_argument(
+        "--finetune-negative-rate",
+        dest="finetune_negative_rate",
+        type=float,
+        default=None,
+        help=(
+            "negative keep rate for the cellular stage only; defaults to "
+            "--negative-rate, which otherwise drives both stages at once"
+        ),
+    )
+    t.add_argument(
+        "--crossfit",
+        type=int,
+        default=0,
+        metavar="K",
+        help=(
+            "refit stage one K times, holding out each fold of cellular "
+            "guides, so its score is out-of-sample where stage two trains; "
+            "0 keeps the in-sample feature the published numbers used"
+        ),
+    )
+    t.add_argument(
+        "--objective",
+        choices=("squared", "logloss"),
+        default="squared",
+        help=(
+            "fit squared error on the binary label, as the published numbers "
+            "did, or log loss as a classifier"
+        ),
+    )
     t.add_argument("--out", default=str(ROOT / "results" / "trueot.tsv"))
     t.set_defaults(func=cmd_trueot)
+
+    cmp_ = sub.add_parser(
+        "compare", help="paired bootstrap between two saved prediction files"
+    )
+    cmp_.add_argument("baseline", help="predictions .npz from the baseline run")
+    cmp_.add_argument("candidate", help="predictions .npz from the new run")
+    cmp_.add_argument("--bootstrap", type=int, default=500)
+    cmp_.add_argument("--seed", type=int, default=0)
+    cmp_.add_argument("--out", default=None, help="write the table to this TSV")
+    cmp_.set_defaults(func=cmd_compare)
 
     b2 = sub.add_parser("bulges", help="score the measured bulge sites")
     b2.add_argument(

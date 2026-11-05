@@ -59,3 +59,39 @@ references:
     end: 6790
     year: 2024
     doi: "10.1093/nar/gkae428"
+  - type: article
+    title: "GUIDE-seq enables genome-wide profiling of off-target cleavage by CRISPR-Cas nucleases"
+    authors:
+      - family-names: Tsai
+        given-names: Shengdar Q.
+    journal: "Nature Biotechnology"
+    volume: 33
+    issue: 2
+    start: 187
+    end: 197
+    year: 2015
+    doi: "10.1038/nbt.3117"
+  - type: article
+    title: "Enhanced proofreading governs CRISPR-Cas9 targeting accuracy"
+    authors:
+      - family-names: Chen
+        given-names: Janice S.
+    journal: "Nature"
+    volume: 550
+    issue: 7676
+    start: 407
+    end: 410
+    year: 2017
+    doi: "10.1038/nature24268"
+  - type: article
+    title: "Prediction of off-target activities for the end-to-end design of CRISPR guide RNAs"
+    authors:
+      - family-names: Listgarten
+        given-names: Jennifer
+    journal: "Nature Biomedical Engineering"
+    volume: 2
+    issue: 1
+    start: 38
+    end: 47
+    year: 2018
+    doi: "10.1038/s41551-017-0178-6"

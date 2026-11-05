@@ -41,5 +41,21 @@ doi:10.5281/zenodo.10902355.
 The refined TrueOT benchmark derives from TrueOT, curated by the Bao lab at
 Rice University, github.com/baolab-rice/CRISPR_OT_scoring.
 
+Earlier cellular GUIDE-seq studies
+----------------------------------
+The same repository redistributes three earlier cellular assays in the same
+aligned format, which this pipeline pools into the fine-tuning stage:
+
+  Tsai et al. 2015, Nature Biotechnology 33(2):187-197,
+  doi:10.1038/nbt.3117. The paper that introduced GUIDE-seq.
+
+  Chen et al. 2017, Nature 550(7676):407-410, doi:10.1038/nature24268.
+  GUIDE-seq profiling accompanying the HypaCas9 variant.
+
+  Listgarten et al. 2018, Nature Biomedical Engineering 2(1):38-47,
+  doi:10.1038/s41551-017-0178-6. The Elevation off-target model.
+
+Cite the original study, not this repository, for any of these measurements.
+
 Check each source's own license before redistribution. This repository asserts
 no rights over any of them.
