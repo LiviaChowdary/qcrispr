@@ -630,6 +630,307 @@ def cmd_compare(args) -> None:
         print(f"\nwrote {out}")
 
 
+def cmd_select(args) -> None:
+    """Choose a configuration without touching the benchmark.
+
+    The benchmark has 100 positives and this project has already read it eight
+    times. Correcting for that bounds the damage but cannot undo it, because
+    each look shaped the next thing tried. The fix is not a better correction,
+    it is to stop selecting on the test set.
+
+    So selection happens here instead, on a guide-level split of the cellular
+    data. Stage one trains on the biochemical assay as usual. The cellular
+    guides are split in two, stage two trains on one part and is scored on the
+    other, and refined TrueOT is never opened. Whatever wins can then be run
+    against the benchmark once, and one test needs no multiplicity correction.
+
+    The split is by guide, not by row. Splitting rows would put the same
+    guide's sites on both sides, and since off-target activity is strongly
+    guide-specific that would score memorisation rather than generalisation.
+    """
+    from .data import guides_in_csv, load_aligned_csvs
+    from .evaluate import bootstrap_average_precision, guide_folds
+    from .features import alignment_feature_names, features_from_alignments
+
+    model = load_cfd_model(args.cfd_weights, args.cfd_pam)
+    extended = not args.basic_features
+    names = alignment_feature_names(extended=extended)
+
+    # Benchmark guides stay excluded even here, so that whatever is selected
+    # can be taken to the benchmark afterwards without re-opening the leakage
+    # question.
+    excluded = guides_in_csv(args.test)
+    print(f"excluding {len(excluded)} benchmark guides from both stages")
+
+    print("loading cellular data")
+    ft_stats: dict = {}
+    ft_records, y_ft, ft_bulges, ft_guide_ids, _ = load_aligned_csvs(
+        args.finetune,
+        "reads",
+        threshold=args.finetune_threshold,
+        negative_rate=args.negative_rate,
+        seed=args.seed,
+        exclude_guides=excluded,
+        dedupe=True,
+        stats=ft_stats,
+    )
+    n_guides = ft_stats["guides"]
+    print(f"  {len(ft_records):,} rows, {int(y_ft.sum()):,} active, {n_guides} guides")
+
+    # One fold of guides becomes the validation set.
+    folds = guide_folds(n_guides, args.splits, seed=args.seed)
+    held = folds[0]
+    val_mask = np.isin(ft_guide_ids, held)
+    fit_mask = ~val_mask
+    print(
+        f"\nvalidation split: {len(held)} of {n_guides} guides held out, "
+        f"{int(val_mask.sum()):,} rows with {int(y_ft[val_mask].sum()):,} active; "
+        f"{int(fit_mask.sum()):,} rows for stage two"
+    )
+    if y_ft[val_mask].sum() == 0:
+        raise SystemExit("validation split has no active sites; raise --splits")
+
+    # The validation guides must be held out of stage one as well, and getting
+    # this wrong reversed the ranking. All 72 cellular guides also appear in
+    # CHANGE-seq, so with stage one trained on them the no-cross-fit
+    # configuration scores validation rows with an in-sample feature. That is
+    # an advantage it cannot have on the benchmark, whose guides are excluded
+    # from stage one entirely, and it made the worst configuration on the
+    # benchmark look like the best on validation by 0.03. Validation has to
+    # reproduce the test set's conditions or it selects for the wrong thing.
+    held_guides = {ft_stats["guide_names"][i] for i in held}
+    stage_one_excluded = set(excluded) | held_guides
+    print(
+        f"\nloading biochemical training set ({args.negative_rate:.0%} of "
+        f"negatives), excluding {len(stage_one_excluded)} guides: "
+        f"{len(excluded)} benchmark plus {len(held_guides)} validation"
+    )
+    train_stats: dict = {}
+    train_records, y_train, _, train_guide_ids, _ = load_aligned_csvs(
+        [args.train],
+        "reads",
+        threshold=args.threshold,
+        negative_rate=args.negative_rate,
+        seed=args.seed,
+        exclude_guides=stage_one_excluded,
+        dedupe=False,
+        stats=train_stats,
+    )
+    print(f"  {len(train_records):,} rows, {int(y_train.sum()):,} active")
+
+    print("featurising")
+    x_train = features_from_alignments(train_records, model, extended=extended)
+    x_ft = features_from_alignments(ft_records, model, extended=extended)
+    train_guides = np.asarray(train_stats["guide_names"])[train_guide_ids]
+    ft_guides = np.asarray(ft_stats["guide_names"])[ft_guide_ids]
+
+    configs = []
+    for objective in args.objectives:
+        for folds_k in args.crossfit_values:
+            configs.append((objective, folds_k))
+
+    rows: list[tuple] = []
+    print()
+    print(f"{'objective':>10}  {'crossfit':>8}  {'validation AUPR':>24}")
+    for objective, folds_k in configs:
+        stage_one, score = _make_stage(objective, args.max_iter, 50, args.seed)
+        stage_one.fit(x_train, y_train.astype(np.float64))
+
+        stage_one_on_ft = score(stage_one, x_ft)
+        if folds_k:
+            stage_one_on_ft = _crossfit_stage_one(
+                x_train,
+                y_train,
+                train_guides,
+                x_ft,
+                ft_guides,
+                stage_one_on_ft,
+                folds_k,
+                objective,
+                args.max_iter,
+                args.seed,
+            )
+        stacked = np.hstack([x_ft, stage_one_on_ft[:, None].astype(np.float32)])
+
+        stage_two, score_two = _make_stage(objective, args.max_iter, 20, args.seed)
+        stage_two.fit(stacked[fit_mask], y_ft[fit_mask].astype(np.float64))
+        predictions = score_two(stage_two, stacked[val_mask])
+
+        point, low, high = bootstrap_average_precision(
+            y_ft[val_mask], predictions, n_boot=args.bootstrap, seed=args.seed
+        )
+        rows.append((objective, folds_k, point, low, high))
+        print(
+            f"{objective:>10}  {folds_k:>8}  {point:7.4f} [{low:.4f},{high:.4f}]"
+        )
+
+    best = max(rows, key=lambda r: r[2])
+    print(
+        f"\nselected on held-out cellular guides: objective={best[0]}, "
+        f"crossfit={best[1]}, validation AUPR {best[2]:.4f}"
+    )
+    print(
+        "run this configuration against the benchmark once. Reading the "
+        "benchmark for any configuration not selected here puts the "
+        "multiplicity problem back."
+    )
+
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w") as handle:
+            handle.write("objective\tcrossfit\tval_aupr\tlow\thigh\tselected\n")
+            for objective, folds_k, point, low, high in rows:
+                flag = int((objective, folds_k) == (best[0], best[1]))
+                handle.write(
+                    f"{objective}\t{folds_k}\t{point:.6f}\t{low:.6f}\t"
+                    f"{high:.6f}\t{flag}\n"
+                )
+        print(f"\nwrote {out}")
+
+
+def cmd_deep(args) -> None:
+    """Train the sequence model, selecting on cellular guides, testing once.
+
+    Two stages, as with the trees: the biochemical assay is plentiful, the
+    cellular one is what the benchmark measures. Here the transfer is done by
+    continuing training at a lower learning rate rather than by stacking a
+    score, which removes the stage-one leakage that cost the tree pipeline a
+    cycle to find.
+
+    The epoch is chosen on held-out cellular guides, never on the benchmark.
+    The benchmark is read once, at the end, and its guides are excluded from
+    both training sources throughout.
+    """
+    from .data import guides_in_csv
+    from .deep import build_model, load_pairs, pick_device, predict, train
+    from .evaluate import average_precision, bootstrap_average_precision, guide_folds
+
+    device = pick_device(args.device)
+    print(f"device: {device}")
+
+    excluded = guides_in_csv(args.test)
+    print(f"excluding {len(excluded)} benchmark guides from both training sources")
+
+    print(f"\nloading biochemical pairs (keeping {args.negative_rate:.0%} of negatives)")
+    bio_g, bio_t, bio_y, _, bio_guides, bio_skipped = load_pairs(
+        [args.train],
+        "reads",
+        threshold=args.threshold,
+        negative_rate=args.negative_rate,
+        seed=args.seed,
+        exclude_guides=excluded,
+        dedupe=False,
+    )
+    print(
+        f"  {bio_g.shape[0]:,} rows, {int(bio_y.sum()):,} active, "
+        f"{len(bio_guides)} guides, {bio_skipped:,} skipped"
+    )
+
+    print("loading cellular pairs")
+    cell_g, cell_t, cell_y, cell_ids, cell_guides, cell_skipped = load_pairs(
+        args.finetune,
+        "reads",
+        threshold=args.finetune_threshold,
+        negative_rate=args.finetune_negative_rate,
+        seed=args.seed,
+        exclude_guides=excluded,
+        dedupe=True,
+    )
+    print(
+        f"  {cell_g.shape[0]:,} rows, {int(cell_y.sum()):,} active, "
+        f"{len(cell_guides)} guides, {cell_skipped:,} skipped"
+    )
+
+    folds = guide_folds(len(cell_guides), args.splits, seed=args.seed)
+    held = folds[0]
+    val = np.isin(cell_ids, held)
+    fit = ~val
+    print(
+        f"  validation: {len(held)} guides held out, {int(val.sum()):,} rows "
+        f"with {int(cell_y[val].sum()):,} active"
+    )
+    if cell_y[val].sum() == 0:
+        raise SystemExit("validation split has no active sites; raise --splits")
+    validation = (cell_g[val], cell_t[val], cell_y[val])
+
+    print("\nstage one, biochemical")
+    model = build_model(width=args.width, dropout=args.dropout)
+    model, _ = train(
+        model,
+        bio_g,
+        bio_t,
+        bio_y,
+        device,
+        epochs=args.epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate,
+        seed=args.seed,
+        validation=validation,
+    )
+
+    print("\nstage two, cellular, lower learning rate")
+    model, val_score = train(
+        model,
+        cell_g[fit],
+        cell_t[fit],
+        cell_y[fit],
+        device,
+        epochs=args.finetune_epochs,
+        batch_size=args.batch_size,
+        learning_rate=args.learning_rate * args.finetune_lr_scale,
+        seed=args.seed,
+        validation=validation,
+    )
+    print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
+
+    print("\nreading the benchmark, once")
+    test_g, test_t, test_y, _, _, test_skipped = load_pairs(
+        [args.test], "label", threshold=None, dedupe=False
+    )
+    print(
+        f"  {test_g.shape[0]:,} rows, {int(test_y.sum()):,} active, "
+        f"{test_skipped:,} skipped"
+    )
+    scores = predict(model, test_g, test_t, device)
+
+    bulges = (test_g == 4).any(axis=1) | (test_t == 4).any(axis=1)
+    subsets = {
+        "all": np.ones(test_y.size, dtype=bool),
+        "bulge only": bulges,
+        "mismatch only": ~bulges,
+    }
+    rows: list[tuple] = []
+    print()
+    print(f"{'subset':>14}  {'n':>8}  {'active':>7}  {'model AUPR':>24}")
+    for name, mask in subsets.items():
+        if test_y[mask].sum() == 0:
+            continue
+        point, low, high = bootstrap_average_precision(
+            test_y[mask], scores[mask], n_boot=args.bootstrap, seed=args.seed
+        )
+        rows.append((name, int(mask.sum()), int(test_y[mask].sum()), point, low, high))
+        print(
+            f"{name:>14}  {int(mask.sum()):>8,}  {int(test_y[mask].sum()):>7}  "
+            f"{point:7.4f} [{low:.4f},{high:.4f}]"
+        )
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out.with_suffix(".predictions.npz"),
+        labels=test_y,
+        predictions=scores,
+        cfd=np.zeros_like(scores),
+        bulges=bulges.astype(np.int16),
+    )
+    with open(out, "w") as handle:
+        handle.write("subset\tn\tn_active\tmodel_aupr\tlow\thigh\n")
+        for name, n, active, point, low, high in rows:
+            handle.write(f"{name}\t{n}\t{active}\t{point:.6f}\t{low:.6f}\t{high:.6f}\n")
+    print(f"\nwrote {out} and {out.with_suffix('.predictions.npz')}")
+
+
 def cmd_bulges(args) -> None:
     """Score the measured bulge sites that standard pipelines cannot reach."""
     from .data import load_bulge_sites
@@ -1143,6 +1444,96 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t.add_argument("--out", default=str(ROOT / "results" / "trueot.tsv"))
     t.set_defaults(func=cmd_trueot)
+
+    dp = sub.add_parser("deep", help="train the sequence model and test once")
+    dp.add_argument(
+        "--train",
+        default=str(
+            ROOT / "external" / "crispr_bulge" / "datasets" / "CHANGEseq"
+            / "include_on_targets"
+            / "CHANGEseq_CR_Lazzarotto_2020_dataset.csv"
+        ),
+    )
+    dp.add_argument(
+        "--test",
+        default=str(
+            ROOT / "external" / "crispr_bulge" / "datasets" / "Refined_TrueOT.csv"
+        ),
+    )
+    dp.add_argument("--finetune", nargs="+", required=True, metavar="CSV")
+    dp.add_argument("--threshold", type=float, default=100.0)
+    dp.add_argument(
+        "--finetune-threshold", dest="finetune_threshold", type=float, default=0.0
+    )
+    dp.add_argument("--negative-rate", dest="negative_rate", type=float, default=0.3)
+    dp.add_argument(
+        "--finetune-negative-rate",
+        dest="finetune_negative_rate",
+        type=float,
+        default=1.0,
+    )
+    dp.add_argument("--epochs", type=int, default=6)
+    dp.add_argument("--finetune-epochs", dest="finetune_epochs", type=int, default=8)
+    dp.add_argument("--batch-size", dest="batch_size", type=int, default=1024)
+    dp.add_argument("--learning-rate", dest="learning_rate", type=float, default=1e-3)
+    dp.add_argument(
+        "--finetune-lr-scale", dest="finetune_lr_scale", type=float, default=0.2
+    )
+    dp.add_argument("--width", type=int, default=128)
+    dp.add_argument("--dropout", type=float, default=0.2)
+    dp.add_argument("--splits", type=int, default=4)
+    dp.add_argument("--device", default="auto")
+    dp.add_argument("--bootstrap", type=int, default=500)
+    dp.add_argument("--seed", type=int, default=0)
+    dp.add_argument("--out", default=str(ROOT / "results" / "deep.tsv"))
+    dp.set_defaults(func=cmd_deep)
+
+    sel = sub.add_parser(
+        "select",
+        help="choose a configuration on held-out cellular guides, not on the benchmark",
+    )
+    sel.add_argument(
+        "--train",
+        default=str(
+            ROOT / "external" / "crispr_bulge" / "datasets" / "CHANGEseq"
+            / "include_on_targets"
+            / "CHANGEseq_CR_Lazzarotto_2020_dataset.csv"
+        ),
+    )
+    # Opened only to read its guide list, so that whatever is selected here
+    # can go to the benchmark afterwards without re-opening leakage. No label
+    # from this file reaches the selection metric.
+    sel.add_argument(
+        "--test",
+        default=str(
+            ROOT / "external" / "crispr_bulge" / "datasets" / "Refined_TrueOT.csv"
+        ),
+    )
+    sel.add_argument("--finetune", nargs="+", required=True, metavar="CSV")
+    sel.add_argument("--cfd-weights", dest="cfd_weights", default=str(DEFAULT_CFD_MISMATCH))
+    sel.add_argument("--cfd-pam", dest="cfd_pam", default=str(DEFAULT_CFD_PAM))
+    sel.add_argument("--threshold", type=float, default=100.0)
+    sel.add_argument(
+        "--finetune-threshold", dest="finetune_threshold", type=float, default=0.0
+    )
+    sel.add_argument("--negative-rate", dest="negative_rate", type=float, default=0.3)
+    sel.add_argument("--max-iter", dest="max_iter", type=int, default=300)
+    sel.add_argument("--splits", type=int, default=4, help="guide folds; one is held out")
+    sel.add_argument(
+        "--crossfit-values",
+        dest="crossfit_values",
+        type=int,
+        nargs="+",
+        default=[0, 8],
+    )
+    sel.add_argument(
+        "--objectives", nargs="+", default=["squared"], choices=("squared", "logloss")
+    )
+    sel.add_argument("--basic-features", action="store_true")
+    sel.add_argument("--bootstrap", type=int, default=500)
+    sel.add_argument("--seed", type=int, default=0)
+    sel.add_argument("--out", default=None)
+    sel.set_defaults(func=cmd_select)
 
     rs = sub.add_parser(
         "rescore", help="recompute a benchmark table from saved predictions"

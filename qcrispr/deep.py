@@ -1,0 +1,325 @@
+"""A sequence model for off-target activity, and the encoding it reads.
+
+Why this exists: the gradient-boosted model in this repository reached 0.4642
+on refined TrueOT and every lever available to it is spent. Pooling five more
+cellular assays, tripling the negatives and changing the objective all failed
+to beat it, and the one intervention that survived correction was a fix to
+stacking rather than extra capacity. The published state of the art, 0.535,
+is a deep sequence model. The remaining gap is architectural.
+
+What the trees cannot see: they get 49 summary features, so a mismatch at
+position 12 is a feature but the *base* context around it is lost. A
+convolution over the aligned pair sees position, identity and neighbourhood
+together, which is what lets a sequence model learn that a G:T wobble next to
+a run of matches behaves unlike the same substitution in isolation.
+
+The alignment is read as given rather than reconstructed. `Align.sgRNA` and
+`Align.off-target` carry gaps explicitly, so a bulge is a position where one
+strand has no base, and nothing has to be guessed.
+"""
+
+from __future__ import annotations
+
+import csv
+from pathlib import Path
+
+import numpy as np
+
+# 0-3 are the bases, 4 is a gap in the alignment, 5 is padding or an
+# ambiguous base. The PAM's N in a guide string lands on 5.
+BASES = {"A": 0, "C": 1, "G": 2, "T": 3, "-": 4}
+N_SYMBOLS = 6
+WINDOW = 24  # 23nt protospacer plus PAM, or 24 with one DNA bulge
+
+# Channels per position: guide symbol, target symbol, and a mismatch flag.
+N_CHANNELS = 2 * N_SYMBOLS + 1
+
+
+def encode_pair(aligned_guide: str, aligned_target: str) -> tuple[np.ndarray, np.ndarray]:
+    """Two length-24 symbol arrays, right-aligned so the PAM lines up.
+
+    Right-aligned rather than left, because the PAM sits at the 3' end and
+    PAM-proximal position is the strongest known determinant of cutting. Left
+    alignment would shift every position by one whenever a bulge lengthens the
+    sequence, so a convolution would see position 17 of a 23mer and position 17
+    of a 24mer as the same place when they are not.
+    """
+    guide = np.full(WINDOW, 5, dtype=np.uint8)
+    target = np.full(WINDOW, 5, dtype=np.uint8)
+    offset = WINDOW - len(aligned_guide)
+    for i, (g, t) in enumerate(zip(aligned_guide.upper(), aligned_target.upper())):
+        guide[offset + i] = BASES.get(g, 5)
+        target[offset + i] = BASES.get(t, 5)
+    return guide, target
+
+
+def load_pairs(
+    paths,
+    label_column: str,
+    threshold: float | None = None,
+    negative_rate: float = 1.0,
+    seed: int = 0,
+    exclude_guides: set[str] | None = None,
+    dedupe: bool = True,
+):
+    """Encode aligned pairs from the measured CSVs.
+
+    Deduplication and subsampling follow `data.load_aligned_csvs` exactly,
+    including the key being guide plus position plus alignment and the
+    duplicate check running before the subsampling draw. Both of those were
+    bugs here once, and a second loader that repeats them would be worse than
+    no second loader.
+    """
+    rng = np.random.default_rng(seed)
+    guides: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    labels: list[int] = []
+    guide_ids: list[int] = []
+    guide_index: dict[str, int] = {}
+    position: dict[tuple, int] = {}
+    dropped: set[tuple] = set()
+    skipped = 0
+
+    for path in paths:
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                if exclude_guides and row["sgRNA"] in exclude_guides:
+                    continue
+                raw = row.get(label_column)
+                if raw is None or raw == "":
+                    skipped += 1
+                    continue
+                value = float(raw)
+                label = int(value > threshold) if threshold is not None else int(value)
+
+                key = (
+                    row["sgRNA"],
+                    row["chrom"],
+                    row["Align.chromStart"],
+                    row["Align.strand"],
+                    row["Align.sgRNA"],
+                    row["Align.off-target"],
+                )
+                if dedupe:
+                    seen_at = position.get(key)
+                    if seen_at is not None:
+                        if label > labels[seen_at]:
+                            labels[seen_at] = label
+                        continue
+                    if key in dropped:
+                        if label == 0:
+                            continue
+                        dropped.discard(key)
+
+                if label == 0 and negative_rate < 1.0 and rng.random() >= negative_rate:
+                    if dedupe:
+                        dropped.add(key)
+                    continue
+
+                aligned_guide = row["Align.sgRNA"]
+                aligned_target = row["Align.off-target"]
+                if not aligned_guide or not aligned_target:
+                    skipped += 1
+                    continue
+                if len(aligned_guide) != len(aligned_target) or len(aligned_guide) > WINDOW:
+                    skipped += 1
+                    continue
+
+                g, t = encode_pair(aligned_guide, aligned_target)
+                guide = row["sgRNA"]
+                if guide not in guide_index:
+                    guide_index[guide] = len(guide_index)
+                if dedupe:
+                    position[key] = len(guides)
+                guides.append(g)
+                targets.append(t)
+                labels.append(label)
+                guide_ids.append(guide_index[guide])
+
+    return (
+        np.stack(guides) if guides else np.zeros((0, WINDOW), np.uint8),
+        np.stack(targets) if targets else np.zeros((0, WINDOW), np.uint8),
+        np.asarray(labels, dtype=np.int8),
+        np.asarray(guide_ids, dtype=np.int32),
+        [g for g, _ in sorted(guide_index.items(), key=lambda kv: kv[1])],
+        skipped,
+    )
+
+
+def to_channels(guides: np.ndarray, targets: np.ndarray) -> np.ndarray:
+    """(n, 24) symbol pairs to (n, 25, 24) float32 channels.
+
+    Built here rather than stored, because one-hot at 25 channels costs 25x
+    the memory of the symbol arrays and 1.4M rows do not need to be held that
+    way.
+    """
+    n = guides.shape[0]
+    out = np.zeros((n, N_CHANNELS, WINDOW), dtype=np.float32)
+    rows = np.arange(n)[:, None]
+    cols = np.arange(WINDOW)[None, :]
+    out[rows, guides.astype(np.int64), cols] = 1.0
+    out[rows, N_SYMBOLS + targets.astype(np.int64), cols] = 1.0
+    # A mismatch channel is redundant in principle and useful in practice: it
+    # saves the first layer from having to learn equality across 36 symbol
+    # combinations.
+    out[:, -1, :] = (guides != targets).astype(np.float32)
+    return out
+
+
+def build_model(channels: int = N_CHANNELS, width: int = 128, dropout: float = 0.2):
+    """A dilated 1D convolution stack over the aligned pair.
+
+    Dilations of 1, 2 and 4 give the last layer a receptive field covering the
+    whole 24-position window, so a prediction can depend on the arrangement of
+    mismatches rather than only their count. That is the thing the 49 summary
+    features cannot express.
+
+    Mean and max pooling are concatenated. Max alone finds the single worst
+    position, mean alone measures overall load, and off-target activity
+    depends on both.
+    """
+    import torch.nn as nn
+
+    def block(in_c: int, out_c: int, kernel: int, dilation: int) -> nn.Sequential:
+        return nn.Sequential(
+            nn.Conv1d(
+                in_c,
+                out_c,
+                kernel,
+                padding=dilation * (kernel - 1) // 2,
+                dilation=dilation,
+            ),
+            nn.BatchNorm1d(out_c),
+            nn.ReLU(),
+        )
+
+    class OffTargetCNN(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.features = nn.Sequential(
+                block(channels, width, 5, 1),
+                block(width, width, 3, 2),
+                block(width, width, 3, 4),
+            )
+            self.head = nn.Sequential(
+                nn.Linear(2 * width, width),
+                nn.ReLU(),
+                nn.Dropout(dropout),
+                nn.Linear(width, 1),
+            )
+
+        def forward(self, x):
+            import torch
+
+            h = self.features(x)
+            pooled = torch.cat([h.mean(dim=2), h.amax(dim=2)], dim=1)
+            return self.head(pooled).squeeze(1)
+
+    return OffTargetCNN()
+
+
+def pick_device(requested: str = "auto"):
+    import torch
+
+    if requested != "auto":
+        return torch.device(requested)
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return torch.device("cpu")
+
+
+def predict(model, guides, targets, device, batch_size: int = 8192) -> np.ndarray:
+    import torch
+
+    model.eval()
+    out = np.empty(guides.shape[0], dtype=np.float64)
+    with torch.no_grad():
+        for start in range(0, guides.shape[0], batch_size):
+            stop = start + batch_size
+            x = torch.from_numpy(
+                to_channels(guides[start:stop], targets[start:stop])
+            ).to(device)
+            out[start:stop] = model(x).float().cpu().numpy()
+    return out
+
+
+def train(
+    model,
+    guides,
+    targets,
+    labels,
+    device,
+    *,
+    epochs: int = 8,
+    batch_size: int = 1024,
+    learning_rate: float = 1e-3,
+    pos_weight: float | None = None,
+    seed: int = 0,
+    validation: tuple | None = None,
+    log=print,
+):
+    """Train with BCE, reporting validation AUPR per epoch when given one.
+
+    `pos_weight` defaults to the empirical imbalance, capped. Uncapped it
+    reaches several thousand here, which makes the gradient from a handful of
+    positives dominate every batch and the model collapses to predicting the
+    positive class everywhere.
+
+    The best epoch is selected by validation AUPR, not by loss. Loss is a
+    calibration measure and the benchmark is a ranking measure, and this
+    project already has one result showing those disagree sharply: a log-loss
+    classifier scored 0.3087 against 0.4273 for squared error.
+    """
+    import torch
+    import torch.nn as nn
+
+    from .evaluate import average_precision
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    n = guides.shape[0]
+    positives = int(labels.sum())
+    if pos_weight is None:
+        pos_weight = min(50.0, (n - positives) / max(1, positives))
+    log(f"  pos_weight {pos_weight:.1f} (imbalance 1:{(n - positives) / max(1, positives):.0f})")
+
+    model = model.to(device)
+    criterion = nn.BCEWithLogitsLoss(
+        pos_weight=torch.tensor(pos_weight, device=device)
+    )
+    optimiser = torch.optim.Adam(model.parameters(), lr=learning_rate)
+
+    best_score = -np.inf
+    best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
+    for epoch in range(1, epochs + 1):
+        model.train()
+        order = rng.permutation(n)
+        total = 0.0
+        for start in range(0, n, batch_size):
+            index = order[start : start + batch_size]
+            x = torch.from_numpy(to_channels(guides[index], targets[index])).to(device)
+            y = torch.from_numpy(labels[index].astype(np.float32)).to(device)
+            optimiser.zero_grad()
+            loss = criterion(model(x), y)
+            loss.backward()
+            optimiser.step()
+            total += float(loss.detach()) * len(index)
+
+        message = f"  epoch {epoch}/{epochs}  loss {total / n:.5f}"
+        if validation is not None:
+            v_guides, v_targets, v_labels = validation
+            scores = predict(model, v_guides, v_targets, device)
+            score = average_precision(v_labels, scores)
+            message += f"  val AUPR {score:.4f}"
+            if score > best_score:
+                best_score = score
+                best_state = {
+                    k: v.detach().clone() for k, v in model.state_dict().items()
+                }
+                message += "  *"
+        log(message)
+
+    if validation is not None:
+        model.load_state_dict(best_state)
+        log(f"  restored best epoch, val AUPR {best_score:.4f}")
+    return model, best_score

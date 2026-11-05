@@ -1477,3 +1477,95 @@ def test_a_smaller_alpha_widens_the_paired_interval():
     assert corrected == pytest.approx(point)
     assert tight_low < wide_low
     assert tight_high > wide_high
+
+
+# ------------------------------------------------------------ sequence encoding
+
+
+def test_encoding_right_aligns_so_the_pam_does_not_move():
+    """A bulge lengthens the alignment, and the PAM must not shift with it.
+
+    PAM-proximal position is the strongest determinant of cutting, so a
+    convolution has to see position 17 of a 23mer and of a 24mer as the same
+    place. Left-aligning would offset every position by one whenever a bulge
+    appears.
+    """
+    from qcrispr.deep import WINDOW, encode_pair
+
+    short_g, short_t = encode_pair(
+        "GTAACGGCAGACTTCTCCACNGG", "TTAACAGCAGACTTCTCAACAGG"
+    )
+    long_g, long_t = encode_pair(
+        "GTA-ACGGCAGACTTCTCCACNGG", "GAACACGCCAGACTTCTCCACAGG"
+    )
+    assert short_g.size == long_g.size == WINDOW
+    # Both PAMs end in GG, so the last two slots carry G regardless of length.
+    assert short_g[-2:].tolist() == [2, 2]
+    assert long_g[-2:].tolist() == [2, 2]
+    # The 23mer is padded on the left, never on the right.
+    assert short_g[0] == 5 and short_t[0] == 5
+    assert long_g[0] != 5
+
+
+def test_encoding_marks_a_gap_distinctly_from_a_base():
+    from qcrispr.deep import encode_pair
+
+    guide, target = encode_pair("ACG-T", "ACGAT")
+    assert guide[-2] == 4, "a gap must not be encoded as any base"
+    assert target[-2] == 0
+    assert set(guide[-5:].tolist()) == {0, 1, 2, 4, 3}
+
+
+def test_channels_are_one_hot_per_strand_plus_a_mismatch_flag():
+    from qcrispr.deep import N_SYMBOLS, encode_pair, to_channels
+
+    guide, target = encode_pair("ACGT", "ACTT")
+    x = to_channels(guide[None], target[None])[0]
+    # One guide symbol and one target symbol set at every position.
+    assert np.allclose(x[:N_SYMBOLS].sum(axis=0), 1.0)
+    assert np.allclose(x[N_SYMBOLS : 2 * N_SYMBOLS].sum(axis=0), 1.0)
+    # Exactly one mismatch, at the third of the four real positions.
+    assert x[-1].sum() == 1.0
+    assert x[-1, -2] == 1.0
+
+
+def test_the_sequence_loader_agrees_with_the_tabular_loader_on_row_counts(tmp_path):
+    """The two loaders must not drift apart on deduplication.
+
+    deep.load_pairs reimplements the dedup key, the max-label rule and the
+    order of the subsampling draw. Each of those has been wrong here once. If
+    the two loaders disagree, the sequence model and the tree model are being
+    trained on different data while the README claims otherwise.
+    """
+    from qcrispr.data import load_aligned_csvs
+    from qcrispr.deep import load_pairs
+
+    site = "GACCCTGTCCACCCCACCTCAGG"
+    other = "GACCCTGTCCACCCCACCTCTGG"
+    first = _write_aligned(
+        tmp_path / "a.csv",
+        [
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr1", start=1000),
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr7", start=2000),
+            _aligned_row(GUIDE_A, other, 40.0, chrom="chr1", start=3000),
+        ],
+    )
+    second = _write_aligned(
+        tmp_path / "b.csv",
+        [
+            # Exact repeat of a row in the first file.
+            _aligned_row(GUIDE_A, site, 0.0, chrom="chr1", start=1000),
+            _aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 7.0),
+        ],
+    )
+
+    for rate in (1.0, 0.0):
+        tabular = load_aligned_csvs(
+            [first, second], "reads", threshold=0.0, negative_rate=rate, dedupe=True
+        )
+        guides, _, labels, _, names, _ = load_pairs(
+            [first, second], "reads", threshold=0.0, negative_rate=rate, dedupe=True
+        )
+        assert guides.shape[0] == len(tabular[0]), f"row counts differ at rate {rate}"
+        assert labels.tolist() == tabular[1].tolist()
+        assert len(names) == 2

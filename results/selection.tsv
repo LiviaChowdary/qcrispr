@@ -1,0 +1,4 @@
+objective	crossfit	val_aupr	low	high	selected
+squared	0	0.611893	0.577159	0.650278	1
+squared	4	0.574133	0.536056	0.610296	0
+squared	8	0.584348	0.546725	0.618703	0
