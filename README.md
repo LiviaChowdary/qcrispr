@@ -14,14 +14,14 @@ the state of the art, so this neither reaches that mark nor is
 distinguishable from it on 100 positives. On bulge-containing sites, 0.2445
 [0.116, 0.436] without cross-fitting, against <=0.045 for prior tools.
 
-Those are two different configurations, which is the honest way to report it.
-Cross-fitting the stage-one feature improves the full benchmark by
-+0.0369 [+0.0020, +0.0718] and makes bulge sites worse by
-0.0533 [0.0015, 0.1423], both established by a paired bootstrap. Pick by
-which subset you care about. Pooling five further cellular assays, or keeping
-every cellular negative instead of 30%, does not reliably improve anything,
-and establishing that took three attempts because the first two runs were
-measuring bugs of mine.
+Eight configurations were evaluated against those 100 positives and the best
+was then reported, so the intervals above are read after a selection and are
+narrower than they should be. Corrected for that, one improvement survives:
+cross-fitting the stage-one feature helps mismatch-only sites, +0.0624
+[+0.0051, +0.1293] at eight folds and +0.0754 [+0.0008, +0.1596] at four.
+Nothing else does, including two claims earlier commits called established.
+The section on selection below has the full accounting, and it is the part of
+this file worth reading first.
 
 **The quantum solver does not earn its place.** Across eight instances a
 swap-neighbourhood annealer is exactly optimal on all of them in 1.2 s, while
@@ -469,10 +469,11 @@ were already out-of-sample.
 | bulge only | 0.2445 | 0.1787 | -0.0657 [-0.1445, +0.0110] | 5.2% |
 | mismatch only | 0.4989 | **0.5743** | **+0.0754 [+0.0226, +0.1345]** | 99.6% |
 
-On mismatch-only sites the difference clears zero at 99.6%, which makes this
-the only intervention in this repository that produces an established gain
-rather than a suggestive one. The direction matched the prediction, which is
-weak evidence that the mechanism is the one described.
+On mismatch-only sites the difference clears zero at 99.6%, and it is the
+only effect here that still clears zero once corrected for the eight
+configurations tried, which the section on selection sets out. The direction
+matched the prediction made before the run, which is weak evidence that the
+mechanism is the one described.
 
 Bulge sites move the other way, and by enough to notice: 95.2% of replicates
 prefer the leaky feature there.
@@ -494,8 +495,9 @@ Bold differences have paired intervals excluding zero.
 
 The bulge harm did shrink at two folds, but so did the mismatch gain, so the
 effects scale together rather than trading off. On the full benchmark the
-difference rises monotonically with fold count, and at eight folds it is the
-only configuration in this repository whose all-sites gain clears zero. The
+difference rises monotonically with fold count, and at eight folds the
+all-sites gain clears zero at 95%, though not once corrected for selection.
+The
 two subset columns peak at four folds and fall back at eight, which against
 intervals of roughly +-0.05 is flat rather than a trend. Reading a peak into
 +0.0754 against +0.0624 would be reading noise.
@@ -572,8 +574,10 @@ Established:
   against their <=0.045 ceiling.
 * It beats CFD on every subset, with non-overlapping intervals on the full
   benchmark.
-* Cross-fitting the stage-one feature improves the full benchmark and
-  degrades bulge sites, by a paired bootstrap on identical test rows.
+* Cross-fitting the stage-one feature improves mismatch-only prediction, at
+  four folds and at eight independently, and survives correction for the
+  eight configurations tried. Its effect on the full benchmark and on bulge
+  sites does not survive that correction.
 
 Not established:
 
@@ -597,6 +601,62 @@ not the ranking it is scored on, since the benchmark is never subsampled.
 of them active, so no positive was lost. Predictions are saved to
 `results/trueot_predictions.npz` so the metric can be re-analysed without
 retraining.
+
+## Eight configurations, one hundred positives
+
+Every result above was measured against the same refined TrueOT benchmark,
+which has 100 active sites. Over this project's history eight configurations
+were run against it: pooled cellular assays, all cellular negatives,
+cross-fitting at two, four and eight folds, log loss, log loss with
+cross-fitting, and two leaked variants. The best was then written into the
+abstract.
+
+A 95% interval read after that choice is not a 95% interval. It ignores that
+the reported number is the maximum of eight draws. `qcrispr compare --alpha`
+computes the Bonferroni level for the six interventions that were candidates
+for improving the model, 0.05/6, which is a 99.17% interval, with 4,000
+resamples because the tails of a 99% interval cannot be resolved from 500.
+
+| intervention | all sites | mismatch only |
+|---|---|---|
+| six assays pooled | +0.0274 [-0.0420, +0.1015] | +0.0433 [-0.0442, +0.1432] |
+| all cellular negatives | +0.0299 [-0.0318, +0.1011] | +0.0454 [-0.0286, +0.1247] |
+| cross-fit, 2 folds | +0.0157 [-0.0572, +0.0967] | +0.0578 [-0.0171, +0.1441] |
+| cross-fit, 4 folds | +0.0324 [-0.0309, +0.1001] | **+0.0754 [+0.0008, +0.1596]** |
+| cross-fit, 8 folds | +0.0369 [-0.0128, +0.0934] | **+0.0624 [+0.0051, +0.1293]** |
+| log loss | **-0.1187 [-0.2068, -0.0306]** | **-0.1104 [-0.2163, -0.0123]** |
+
+What survives the correction:
+
+* Cross-fitting improves mismatch-only prediction. Four folds and eight folds
+  both clear zero independently, which is more convincing than either alone.
+* Log loss is worse than squared error, on the full benchmark and on mismatch
+  sites.
+
+What does not, including two claims this repository previously called
+established:
+
+* Cross-fitting improves the full benchmark. At 95% this read +0.0369
+  [+0.0020, +0.0718]; corrected it is [-0.0128, +0.0934]. The commit that
+  introduced it called it the only established gain here, which was true of a
+  single comparison read in isolation and is not true of the comparison that
+  was actually made.
+* Cross-fitting harms bulge sites. At 95% this read -0.0533 [-0.1423,
+  -0.0015]; corrected it is [-0.1765, +0.0219].
+* Pooling cellular assays, and keeping every cellular negative.
+
+Bonferroni does not repair this, it only bounds it. The correction accounts
+for how many times the benchmark was looked at, not for the fact that each
+look informed the next thing tried, which is the stronger form of the same
+problem and has no post-hoc fix. The benchmark has been used for model
+selection and is no longer a clean held-out set for this project.
+
+The right protocol was available the whole time and was not used: choose the
+configuration on the CHANGE-seq cross-validation already in this repository,
+then run the chosen one against TrueOT once. One test needs no correction.
+Anyone continuing this work should do that rather than adding a ninth
+configuration, and should treat the numbers above as the ceiling of what this
+benchmark can still support rather than as a scoreboard.
 
 ## What is not done
 

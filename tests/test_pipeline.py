@@ -1448,3 +1448,32 @@ def test_paired_difference_detects_harm_as_readily_as_gain():
     assert gain > 0 and gain_low > 0 and gain_wins > 0.95
     assert harm < 0 and harm_high < 0 and harm_wins < 0.05
     assert harm == pytest.approx(-gain)
+
+
+def test_a_smaller_alpha_widens_the_paired_interval():
+    """Guards the multiplicity correction against being cosmetic.
+
+    Eight configurations were compared against one baseline over this
+    project's history and the best was then reported. A 95% interval read
+    after that choice is not a 95% interval, so `compare --alpha` exists to
+    compute the Bonferroni level. If alpha were ignored the correction would
+    look applied while changing nothing, which is worse than not offering it.
+    """
+    from qcrispr.evaluate import bootstrap_paired_difference
+
+    rng = np.random.default_rng(13)
+    labels = (rng.random(6000) < 0.02).astype(np.int8)
+    noise = rng.random(6000)
+    weak = noise + labels * 0.30
+    strong = noise + labels * 0.38
+
+    point, wide_low, wide_high, _ = bootstrap_paired_difference(
+        labels, weak, strong, n_boot=400, seed=2, alpha=0.05
+    )
+    corrected, tight_low, tight_high, _ = bootstrap_paired_difference(
+        labels, weak, strong, n_boot=400, seed=2, alpha=0.05 / 6
+    )
+    # The point estimate is a property of the data, not of the level.
+    assert corrected == pytest.approx(point)
+    assert tight_low < wide_low
+    assert tight_high > wide_high

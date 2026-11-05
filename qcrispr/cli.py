@@ -572,7 +572,8 @@ def cmd_compare(args) -> None:
 
     print(f"baseline:  {Path(args.baseline).name}")
     print(f"candidate: {Path(args.candidate).name}")
-    print(f"{len(labels):,} sites, {int(labels.sum()):,} active\n")
+    print(f"{len(labels):,} sites, {int(labels.sum()):,} active")
+    print(f"{100 * (1 - args.alpha):.4g}% intervals, {args.bootstrap:,} resamples\n")
 
     subsets = {
         "all": np.ones(labels.size, dtype=bool),
@@ -590,7 +591,12 @@ def cmd_compare(args) -> None:
         first = average_precision(labels[mask], a[mask])
         second = average_precision(labels[mask], b[mask])
         diff, low, high, wins = bootstrap_paired_difference(
-            labels[mask], a[mask], b[mask], n_boot=args.bootstrap, seed=args.seed
+            labels[mask],
+            a[mask],
+            b[mask],
+            n_boot=args.bootstrap,
+            seed=args.seed,
+            alpha=args.alpha,
         )
         # Both tails. Testing only the positive one reports an established
         # harm as undecided, which is the direction of error that flatters
@@ -1153,6 +1159,18 @@ def build_parser() -> argparse.ArgumentParser:
     cmp_.add_argument("baseline", help="predictions .npz from the baseline run")
     cmp_.add_argument("candidate", help="predictions .npz from the new run")
     cmp_.add_argument("--bootstrap", type=int, default=500)
+    cmp_.add_argument(
+        "--alpha",
+        type=float,
+        default=0.05,
+        help=(
+            "two-sided level for the interval. Lower it when several "
+            "configurations were compared against one baseline and the best "
+            "was then picked, because a 95%% interval read after that choice "
+            "is not a 95%% interval: 0.05 divided by the number of "
+            "configurations tried is the Bonferroni level"
+        ),
+    )
     cmp_.add_argument("--seed", type=int, default=0)
     cmp_.add_argument("--out", default=None, help="write the table to this TSV")
     cmp_.set_defaults(func=cmd_compare)
