@@ -294,6 +294,80 @@ def _crossfit_stage_one(
     return out
 
 
+def _benchmark_subsets(bulges: np.ndarray) -> dict:
+    """The three subsets every TrueOT table reports, defined in one place."""
+    return {
+        "all": np.ones(bulges.size, dtype=bool),
+        "bulge only": bulges > 0,
+        "mismatch only": bulges == 0,
+    }
+
+
+def _score_table(labels, predictions, cfd, bulges, n_boot: int, seed: int):
+    """Print the CFD-versus-model table and return its rows.
+
+    Shared by `trueot`, which has just trained, and `rescore`, which reads a
+    saved prediction file. Two copies of this would drift, and a metric fix
+    applied to one of them would silently leave the other reporting the old
+    numbers.
+    """
+    from .evaluate import bootstrap_average_precision
+
+    rows: list[tuple] = []
+    print()
+    print(
+        f"{'subset':>14}  {'n':>8}  {'active':>7}  {'CFD AUPR':>22}  "
+        f"{'model AUPR':>22}"
+    )
+    for name, mask in _benchmark_subsets(bulges).items():
+        if labels[mask].sum() == 0:
+            continue
+        cfd_score, cfd_low, cfd_high = bootstrap_average_precision(
+            labels[mask], cfd[mask], n_boot=n_boot, seed=seed
+        )
+        model_score, model_low, model_high = bootstrap_average_precision(
+            labels[mask], predictions[mask], n_boot=n_boot, seed=seed
+        )
+        rows.append(
+            (name, int(mask.sum()), int(labels[mask].sum()), cfd_score, model_score)
+        )
+        print(
+            f"{name:>14}  {int(mask.sum()):>8,}  {int(labels[mask].sum()):>7}  "
+            f"{cfd_score:7.4f} [{cfd_low:.4f},{cfd_high:.4f}]  "
+            f"{model_score:7.4f} [{model_low:.4f},{model_high:.4f}]"
+        )
+    return rows
+
+
+def cmd_rescore(args) -> None:
+    """Recompute a benchmark table from saved predictions, without retraining.
+
+    The reason this exists: the AUPR implementation was found to mishandle
+    tied scores, and the models tie heavily. Recomputing ten tables by
+    retraining would have cost hours and introduced the chance of a
+    configuration drifting between the original run and the rerun.
+    """
+    data = np.load(args.predictions)
+    rows = _score_table(
+        data["labels"].astype(np.int8),
+        data["predictions"].astype(np.float64),
+        data["cfd"].astype(np.float64),
+        data["bulges"],
+        args.bootstrap,
+        args.seed,
+    )
+    if args.out:
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with open(out, "w") as handle:
+            handle.write("subset\tn\tn_active\tcfd_aupr\tmodel_aupr\n")
+            for name, n, active, cfd_score, model_score in rows:
+                handle.write(
+                    f"{name}\t{n}\t{active}\t{cfd_score:.6f}\t{model_score:.6f}\n"
+                )
+        print(f"\nwrote {out}")
+
+
 def cmd_trueot(args) -> None:
     """Train on CHANGE-seq with bulges, test on the refined TrueOT benchmark.
 
@@ -434,34 +508,9 @@ def cmd_trueot(args) -> None:
         stage_two.fit(x_ft_stacked, y_ft.astype(np.float64))
         predictions = score_two(stage_two, x_test_stacked)
 
-    subsets = {
-        "all": np.ones(len(y_test), dtype=bool),
-        "bulge only": test_bulges > 0,
-        "mismatch only": test_bulges == 0,
-    }
-    rows: list[tuple] = []
-    print()
-    print(
-        f"{'subset':>14}  {'n':>8}  {'active':>7}  {'CFD AUPR':>22}  "
-        f"{'model AUPR':>22}"
+    rows = _score_table(
+        y_test, predictions, cfd_test, test_bulges, args.bootstrap, args.seed
     )
-    for name, mask in subsets.items():
-        if y_test[mask].sum() == 0:
-            continue
-        cfd_score, cfd_low, cfd_high = bootstrap_average_precision(
-            y_test[mask], cfd_test[mask], n_boot=args.bootstrap, seed=args.seed
-        )
-        model_score, model_low, model_high = bootstrap_average_precision(
-            y_test[mask], predictions[mask], n_boot=args.bootstrap, seed=args.seed
-        )
-        rows.append(
-            (name, int(mask.sum()), int(y_test[mask].sum()), cfd_score, model_score)
-        )
-        print(
-            f"{name:>14}  {int(mask.sum()):>8,}  {int(y_test[mask].sum()):>7}  "
-            f"{cfd_score:7.4f} [{cfd_low:.4f},{cfd_high:.4f}]  "
-            f"{model_score:7.4f} [{model_low:.4f},{model_high:.4f}]"
-        )
 
     # Keep the predictions so this benchmark can be re-analysed without
     # retraining: a question about the metric should not cost a training run.
@@ -1088,6 +1137,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     t.add_argument("--out", default=str(ROOT / "results" / "trueot.tsv"))
     t.set_defaults(func=cmd_trueot)
+
+    rs = sub.add_parser(
+        "rescore", help="recompute a benchmark table from saved predictions"
+    )
+    rs.add_argument("predictions", help="a .predictions.npz written by trueot")
+    rs.add_argument("--bootstrap", type=int, default=500)
+    rs.add_argument("--seed", type=int, default=0)
+    rs.add_argument("--out", default=None, help="write the table to this TSV")
+    rs.set_defaults(func=cmd_rescore)
 
     cmp_ = sub.add_parser(
         "compare", help="paired bootstrap between two saved prediction files"

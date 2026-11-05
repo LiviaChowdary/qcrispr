@@ -739,6 +739,52 @@ def test_average_precision_matches_sklearn():
         )
 
 
+def test_average_precision_handles_ties():
+    """Continuous random scores never tie, so they never tested this.
+
+    The implementation used to step once per row, which breaks ties in
+    whatever order they arrived and credits a positive for beating negatives
+    it only drew with. It is not a corner case here: CFD is a product of
+    table lookups and the trained models put two thirds of all sites on one
+    value, so the inflation it caused was 0.024 on the CFD baseline.
+    """
+    from sklearn.metrics import average_precision_score
+
+    cases = [
+        # Every score identical, so the only honest answer is the base rate.
+        (np.array([0, 1, 0, 1, 0, 1, 0, 0], np.int8), np.zeros(8), 3 / 8),
+        (np.array([1, 1, 0, 0, 0, 0], np.int8), np.array([0.0, 0.0, 1.0, 1.0, 1.0, 1.0]), None),
+        (np.array([1, 1, 0, 0, 0, 0], np.int8), np.array([1.0, 1.0, 0.0, 0.0, 0.0, 0.0]), 1.0),
+        (
+            np.array([0, 1, 0, 1, 0, 0, 1, 0], np.int8),
+            np.array([0.5, 0.5, 0.5, 0.5, 0.5, 0.9, 0.1, 0.5]),
+            None,
+        ),
+    ]
+    for labels, scores, expected in cases:
+        mine = average_precision(labels, scores)
+        assert mine == pytest.approx(average_precision_score(labels, scores))
+        if expected is not None:
+            assert mine == pytest.approx(expected)
+
+
+def test_average_precision_matches_sklearn_on_heavily_tied_scores():
+    """Randomised, but rounded hard so ties dominate."""
+    from sklearn.metrics import average_precision_score
+
+    rng = np.random.default_rng(11)
+    for _ in range(10):
+        n = int(rng.integers(200, 900))
+        labels = (rng.random(n) < 0.04).astype(np.int8)
+        if labels.sum() == 0:
+            labels[0] = 1
+        # One decimal place, so a few hundred rows share ten values.
+        scores = np.round(rng.random(n), 1)
+        assert average_precision(labels, scores) == pytest.approx(
+            average_precision_score(labels, scores)
+        )
+
+
 def test_average_precision_is_one_for_a_perfect_ranking():
     labels = np.array([1, 1, 0, 0, 0], dtype=np.int8)
     assert average_precision(labels, np.array([9.0, 8.0, 1.0, 0.5, 0.0])) == pytest.approx(1.0)

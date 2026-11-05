@@ -7,17 +7,17 @@ Two results, both measured rather than asserted.
 
 **Off-target prediction.** On the refined TrueOT benchmark, trained on
 CHANGE-seq and fine-tuned on cellular GUIDE-seq with all benchmark guides
-excluded: AUPR 0.4643 [0.373, 0.553] with `--crossfit 8`. The lower bound is
+excluded: AUPR 0.4642 [0.375, 0.554] with `--crossfit 8`. The lower bound is
 above the <=0.237 ceiling reported for every prior published tool. The
 interval contains the 0.535 held by the transfer-learning model that defines
 the state of the art, so this neither reaches that mark nor is
 distinguishable from it on 100 positives. On bulge-containing sites, 0.2445
-[0.112, 0.427] without cross-fitting, against <=0.045 for prior tools.
+[0.116, 0.436] without cross-fitting, against <=0.045 for prior tools.
 
 Those are two different configurations, which is the honest way to report it.
 Cross-fitting the stage-one feature improves the full benchmark by
-+0.0369 [+0.0025, +0.0727] and makes bulge sites worse by
-0.0533 [0.0023, 0.1414], both established by a paired bootstrap. Pick by
++0.0369 [+0.0020, +0.0718] and makes bulge sites worse by
+0.0533 [0.0015, 0.1423], both established by a paired bootstrap. Pick by
 which subset you care about. Pooling five further cellular assays, or keeping
 every cellular negative instead of 30%, does not reliably improve anything,
 and establishing that took three attempts because the first two runs were
@@ -243,9 +243,9 @@ and so are evaluable.
 
 | | mean AUPR | median | p10 | p90 | mean Spearman |
 |---|---|---|---|---|---|
-| published CFD | 0.1917 | 0.1591 | 0.0963 | 0.2967 | 0.1792 |
-| gradient boosting, 24 features | 0.4391 | 0.4335 | 0.2909 | 0.5881 | 0.2047 |
-| **+ per-position mismatch identity** | **0.4756** | 0.4644 | 0.3241 | 0.6960 | 0.2024 |
+| published CFD | 0.1855 | 0.1565 | 0.0947 | 0.2894 | 0.1792 |
+| gradient boosting, 24 features | 0.4352 | 0.4321 | 0.2909 | 0.5771 | 0.2047 |
+| **+ per-position mismatch identity** | **0.4715** | 0.4637 | 0.3046 | 0.6866 | 0.2024 |
 
 This comparison is the one the field does not have. The largest independent
 deep-learning benchmark on this data, Zhang et al. 2023 in *Briefings in
@@ -254,9 +254,9 @@ only that it loses. On identical folds, CFD reaches 0.19 and a gradient-boosted
 model on the same alignment information reaches 0.48, two and a half times
 better.
 
-Adding per-position mismatch identity was worth +0.037 mean AUPR, and most of
-it landed in the upper tail: p90 moved from 0.588 to 0.696 while the median
-moved only 0.031. The model got better at the guides it was already handling
+Adding per-position mismatch identity was worth +0.036 mean AUPR, and most of
+it landed in the upper tail: p90 moved from 0.577 to 0.687 while the median
+moved only 0.032. The model got better at the guides it was already handling
 well rather than at the hard ones. Those twenty columns are categorical codes
 (0 for a match, 1-12 for which mismatch pair), which is the compact form of
 the sequence encoding the stronger published models use: as a one-hot it
@@ -324,19 +324,35 @@ with bulges, which matches the published composition exactly.
 ### A 60% leakage problem, found by checking
 
 Six of the ten refined-TrueOT guides also appear in the CHANGE-seq training
-file. Training on all of it scores the model partly on guides it has already
-seen. Guide exclusion is therefore the default, and `--keep-overlap`
-reproduces the leaked number so the effect is measurable:
+file, and all six appear in the cellular GUIDE-seq file too. Training on
+either unmodified scores the model partly on guides it has already seen.
+Guide exclusion is therefore the default, and `--keep-overlap` reproduces the
+leaked numbers so the effect is measured rather than assumed:
 
-| subset | leaked | leakage-free | leakage-free + transfer |
+| configuration | all sites | bulge only | mismatch only |
 |---|---|---|---|
-| all | 0.2041 | 0.2878 | **0.4274** |
-| bulge only | 0.1314 | 0.1876 | **0.2445** |
-| mismatch only | 0.2374 | 0.3274 | **0.4989** |
+| leaked, no transfer | 0.2044 | 0.1314 | 0.2379 |
+| clean, no transfer | 0.2883 | 0.1876 | 0.3281 |
+| leaked, with transfer | 0.5046 | 0.2811 | 0.5809 |
+| clean, with transfer | **0.4273** | **0.2445** | **0.4989** |
 
-Removing training data raised every score, which is backwards. The bootstrap
-below explains why that was not worth celebrating: with 100 positives the
-intervals are wide enough that an 0.08 shift is not clearly a real effect.
+The two leaked rows point in opposite directions, and that is the useful part.
+Without the cellular stage, keeping the shared guides makes the model worse,
+0.2044 against 0.2883. With it, they inflate the headline to 0.5046 against
+0.4273, a paired difference of +0.0773 [+0.0002, +0.1638] on identical test
+rows. The lower bound is two ten-thousandths above zero, so this clears the
+bar and barely.
+
+That asymmetry has a mechanism. The benchmark is cellular. Cellular rows for a
+benchmark guide are close to test data, so letting them into the fine-tuning
+stage lets the model memorise the very guides it will be scored on.
+Biochemical rows for the same guide are a different readout and carry no such
+shortcut, which is why the no-transfer leak does nothing useful.
+
+So the 0.077 that exclusion gives up is larger than any improvement found
+anywhere else in this repository. Reporting the leaked configuration would
+have been the single most effective way to inflate this work, which is the
+reason exclusion is the default rather than a flag.
 
 ### Which cellular data survives that exclusion
 
@@ -368,7 +384,7 @@ train on CHANGE-seq, then fine-tune on cellular data, here by feeding the
 biochemical model's score to a second model trained on the cellular rows. All
 ten benchmark guides are excluded from every source.
 
-That single change moved the full benchmark from 0.2878 to 0.4274, which
+That single change moved the full benchmark from 0.2883 to 0.4273, which
 dwarfs every feature-engineering gain in this repo. The within-assay advantage
 really does not survive the assay shift, and no amount of better features
 substitutes for training on the readout you will be scored on.
@@ -376,11 +392,11 @@ substitutes for training on the readout you will be scored on.
 Pooling all six cellular assays instead of one is the obvious next move, and
 it does not work. Deduplicated correctly, the pool is 1,594,471 rows across
 108 guides against 903,340 rows across 72, with the same 2,467 active sites,
-and the benchmark goes from 0.4274 to 0.4543.
+and the benchmark goes from 0.4273 to 0.4547.
 
 ### Did pooling help? A paired bootstrap says no
 
-Two models, two intervals, [0.341, 0.522] and [0.358, 0.555]. They overlap
+Two models, two intervals, [0.343, 0.523] and [0.361, 0.557]. They overlap
 almost entirely, and that overlap is not the test. Both models scored the same
 351,483 sites, so the sites can be resampled once per replicate and both
 models rescored on that resample. Their shared sampling noise cancels in the
@@ -389,9 +405,9 @@ model's own:
 
 | subset | one assay | six pooled | paired difference | replicates favouring the pool |
 |---|---|---|---|---|
-| all | 0.4274 | 0.4543 | +0.0269 [-0.0270, +0.0809] | 80.8% |
-| bulge only | 0.2445 | 0.2171 | -0.0274 [-0.1371, +0.0720] | 29.2% |
-| mismatch only | 0.4989 | 0.5414 | +0.0424 [-0.0341, +0.1181] | 87.6% |
+| all | 0.4273 | 0.4547 | +0.0274 [-0.0250, +0.0812] | 82.4% |
+| bulge only | 0.2445 | 0.2171 | -0.0274 [-0.1380, +0.0713] | 29.6% |
+| mismatch only | 0.4989 | 0.5422 | +0.0433 [-0.0295, +0.1166] | 89.4% |
 
 Every interval contains zero. Pooling is not established, and on bulge sites
 the point estimate moves the wrong way. Reproduce it with `qcrispr compare`,
@@ -413,13 +429,13 @@ aligned to the guide in several ways and 266,402 rows of that file share a
 position while describing a different alignment. The full key collides zero
 times inside either file tested and still finds all 2,120,340 GUIDEseq rows
 inside FullGUIDEseq. The wrong key was caught by re-running the published
-single-assay number and getting 0.3958 instead of 0.4274.
+single-assay number and getting 0.3958 instead of 0.4273.
 
 The second was ordering. Negative subsampling ran before the duplicate check,
 independently per file, so a site listed in k files entered with probability
 1-(1-rate)^k instead of rate. That inflated the pooled negative set to
 2,518,636 rows and skewed it towards sites several groups happened to report.
-Fixing the order dropped the pool to 1,594,471 rows and the result to 0.4543,
+Fixing the order dropped the pool to 1,594,471 rows and the result to 0.4547,
 at which point the paired difference stopped clearing zero.
 
 So the apparent gain came from a biased negative set, not from the extra
@@ -449,9 +465,9 @@ were already out-of-sample.
 
 | subset | in-sample feature | cross-fitted | paired difference | replicates favouring cross-fit |
 |---|---|---|---|---|
-| all | 0.4274 | 0.4597 | +0.0324 [-0.0147, +0.0767] | 90.4% |
-| bulge only | 0.2445 | 0.1787 | -0.0657 [-0.1535, +0.0081] | 4.8% |
-| mismatch only | 0.4989 | **0.5745** | **+0.0755 [+0.0223, +0.1358]** | 99.6% |
+| all | 0.4273 | 0.4597 | +0.0324 [-0.0150, +0.0765] | 91.0% |
+| bulge only | 0.2445 | 0.1787 | -0.0657 [-0.1445, +0.0110] | 5.2% |
+| mismatch only | 0.4989 | **0.5743** | **+0.0754 [+0.0226, +0.1345]** | 99.6% |
 
 On mismatch-only sites the difference clears zero at 99.6%, which makes this
 the only intervention in this repository that produces an established gain
@@ -469,10 +485,10 @@ fewer folds hold out more guides per refit. Running the sweep refuted it:
 
 | folds | guides held out per refit | all sites | bulge only | mismatch only |
 |---|---|---|---|---|
-| 0 | none, in-sample | 0.4274 | 0.2445 | 0.4989 |
-| 2 | 36 of 72 | +0.0147 | -0.0444 | +0.0582 |
-| 4 | 18 of 72 | +0.0324 | -0.0657 | **+0.0755** |
-| 8 | 9 of 72 | **+0.0369** | **-0.0533** | **+0.0625** |
+| 0 | none, in-sample | 0.4273 | 0.2445 | 0.4989 |
+| 2 | 36 of 72 | +0.0157 | -0.0444 | +0.0578 |
+| 4 | 18 of 72 | +0.0324 | -0.0657 | **+0.0754** |
+| 8 | 9 of 72 | **+0.0369** | **-0.0533** | **+0.0624** |
 
 Bold differences have paired intervals excluding zero.
 
@@ -482,7 +498,7 @@ difference rises monotonically with fold count, and at eight folds it is the
 only configuration in this repository whose all-sites gain clears zero. The
 two subset columns peak at four folds and fall back at eight, which against
 intervals of roughly +-0.05 is flat rather than a trend. Reading a peak into
-+0.0755 against +0.0625 would be reading noise.
++0.0754 against +0.0624 would be reading noise.
 
 More folds means each refit trains on more guides, so its out-of-fold score
 is a closer stand-in for a genuinely unseen guide. That fits the monotone
@@ -499,34 +515,75 @@ that the bulge column cannot carry a mechanism.
 Because the two subsets pull in opposite directions, the all-sites difference
 does not clear zero, and `--crossfit` is therefore off by default.
 
+### The metric itself was wrong on ties
+
+AUPR is computed here rather than imported, on the argument that the metric
+deserves auditing when the whole claim rests on it. That argument cuts both
+ways: the implementation stepped once per row, which breaks ties in whatever
+order they arrived and credits a positive for beating negatives it only drew
+with. On a vector where every score is identical it returned 0.5 where the
+only honest answer is the base rate.
+
+Ties are not a corner case here. CFD is a product of discrete table lookups,
+and the trained models put two thirds of all sites on a single value, rising
+to 86% with cross-fitting. The correct computation steps once per distinct
+score, and it moves the published baseline more than it moves the model:
+
+| | before | after |
+|---|---|---|
+| CFD, all sites | 0.1446 | 0.1206 |
+| CFD, per-guide mean | 0.1917 | 0.1855 |
+| this model, all sites | 0.4274 | 0.4273 |
+| this model, per-guide mean | 0.4756 | 0.4715 |
+
+So the error was inflating the thing being beaten. Every conclusion in this
+file survived the fix, and the CFD comparison is better than it was claimed to
+be.
+
+There was a test asserting agreement with sklearn, and it passed the whole
+time. It drew scores from `rng.random`, which essentially never ties, so it
+exercised everything except the broken path. The replacement tests round
+scores to one decimal so a few hundred rows share ten values, and check the
+degenerate cases directly. `qcrispr rescore` recomputes any benchmark table
+from its saved predictions, which is how ten tables were corrected without
+retraining.
+
+Numbers quoted in the section above on the pooling near-miss are what was
+reported at the time, under the old metric, and are left as they were said.
+
 ### What the intervals establish, and what they do not
 
 AUPR with 95% percentile bootstrap intervals, 500 resamples:
 
-| subset | n | active | CFD | this model | prior tools | Yaish & Orenstein |
-|---|---|---|---|---|---|---|
-| all | 351,483 | 100 | 0.1446 [0.067, 0.193] | **0.4274 [0.341, 0.522]** | <=0.237 | 0.535 |
-| bulge only | 118,170 | 27 | 0.0293 [0.012, 0.072] | **0.2445 [0.112, 0.427]** | <=0.045 | >=0.213 |
-| mismatch only | 233,313 | 73 | 0.2335 [0.149, 0.332] | **0.4989 [0.397, 0.600]** | - | - |
+Two configurations, because cross-fitting helps one subset and harms another.
+
+| subset | n | active | CFD | no cross-fit | 8 folds | prior tools | Yaish & Orenstein |
+|---|---|---|---|---|---|---|---|
+| all | 351,483 | 100 | 0.1206 [0.062, 0.191] | 0.4273 [0.343, 0.523] | **0.4642 [0.375, 0.554]** | <=0.237 | 0.535 |
+| bulge only | 118,170 | 27 | 0.0291 [0.013, 0.085] | **0.2445 [0.116, 0.436]** | 0.1912 [0.081, 0.349] | <=0.045 | >=0.213 |
+| mismatch only | 233,313 | 73 | 0.2334 [0.150, 0.332] | 0.4989 [0.400, 0.602] | **0.5613 [0.455, 0.666]** | - | - |
 
 Established:
 
 * It beats every prior published tool on this benchmark. The lower bound,
-  0.341, sits above the <=0.237 ceiling reported for COSMID, CRISTA,
-  CRISPR-Net and CRISPR-IP.
-* On bulge sites it beats prior tools by a wide margin: lower bound 0.112
-  against their <=0.045, roughly eight times the point estimate of the best
-  prior tool.
+  0.375 with cross-fitting and 0.343 without, sits above the <=0.237 ceiling
+  reported for COSMID, CRISTA, CRISPR-Net and CRISPR-IP.
+* On bulge sites it beats prior tools by a wide margin: lower bound 0.116
+  against their <=0.045 ceiling.
 * It beats CFD on every subset, with non-overlapping intervals on the full
   benchmark.
+* Cross-fitting the stage-one feature improves the full benchmark and
+  degrades bulge sites, by a paired bootstrap on identical test rows.
 
 Not established:
 
-* Parity with the 0.535 state of the art. The upper bound is 0.522, just
-  short, so the honest statement is that this is close to but still behind
-  the best published model.
+* Parity with the 0.535 state of the art, in either direction. With
+  cross-fitting the interval runs to 0.554, so it contains 0.535: this
+  neither reaches that mark nor is distinguishable from it. An earlier
+  version of this file claimed the upper bound fell just short of parity,
+  which was true of the configuration measured then and is not true now.
 * Beating the specialist bulge model. The point estimate of 0.2445 is above
-  its >=0.213, but with 27 positives the interval runs to 0.427 and contains
+  its >=0.213, but with 27 positives the interval runs to 0.436 and contains
   it. A point estimate above a published number is not a win when the
   interval is this wide.
 

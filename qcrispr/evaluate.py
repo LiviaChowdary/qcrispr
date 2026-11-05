@@ -67,18 +67,32 @@ class ModelReport:
 def average_precision(labels: np.ndarray, scores: np.ndarray) -> float:
     """Area under the precision-recall curve, as the step sum.
 
-    Equivalent to sklearn's average_precision_score. Implemented here so the
-    metric is auditable rather than a black box, since the whole argument of
-    this module is about which metric gets reported.
+    Equivalent to sklearn's average_precision_score, including on tied
+    scores, which is checked against it on the real prediction vectors rather
+    than only on random ones. Implemented here so the metric is auditable
+    rather than a black box, since the whole argument of this module is about
+    which metric gets reported.
     """
     positives = int(labels.sum())
     if positives == 0 or positives == labels.size:
         return float("nan")
+
     order = np.argsort(-scores, kind="mergesort")
+    ranked_scores = scores[order]
     hits = labels[order].astype(np.float64)
-    true_positives = np.cumsum(hits)
-    precision = true_positives / np.arange(1, hits.size + 1)
-    return float((precision * hits).sum() / positives)
+
+    # Thresholds are distinct score values, not rows. Stepping per row instead
+    # silently assumes every tie is broken in the sorted order it happens to
+    # arrive in, which credits a positive for beating negatives it merely drew
+    # with. That inflates the score, and the models here tie heavily: two
+    # thirds of sites can share one value, so this is not a corner case.
+    boundaries = np.r_[np.flatnonzero(np.diff(ranked_scores)), hits.size - 1]
+    true_positives = np.cumsum(hits)[boundaries]
+    seen = (boundaries + 1).astype(np.float64)
+
+    precision = true_positives / seen
+    recall = true_positives / positives
+    return float(np.sum(np.diff(np.r_[0.0, recall]) * precision))
 
 
 def bootstrap_average_precision(
