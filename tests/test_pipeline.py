@@ -1375,3 +1375,30 @@ def test_a_positive_reading_survives_a_site_dropped_as_a_negative(tmp_path):
     )
     assert len(records) == 1
     assert labels.tolist() == [1]
+
+
+def test_paired_difference_detects_harm_as_readily_as_gain():
+    """Both tails, because the reporting bug came from testing only one.
+
+    `qcrispr compare` labelled an interval lying entirely below zero as
+    undecided, so the tool could not say an intervention made things worse.
+    That error runs in the direction that flatters whatever is proposed, which
+    is the direction worth a test.
+    """
+    from qcrispr.evaluate import bootstrap_paired_difference
+
+    rng = np.random.default_rng(5)
+    labels = (rng.random(4000) < 0.02).astype(np.int8)
+    noise = rng.random(4000)
+    weak = noise + labels * 0.30
+    strong = noise + labels * 0.45
+
+    gain, gain_low, _, gain_wins = bootstrap_paired_difference(
+        labels, weak, strong, n_boot=200, seed=1
+    )
+    harm, _, harm_high, harm_wins = bootstrap_paired_difference(
+        labels, strong, weak, n_boot=200, seed=1
+    )
+    assert gain > 0 and gain_low > 0 and gain_wins > 0.95
+    assert harm < 0 and harm_high < 0 and harm_wins < 0.05
+    assert harm == pytest.approx(-gain)

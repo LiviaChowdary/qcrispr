@@ -7,13 +7,21 @@ Two results, both measured rather than asserted.
 
 **Off-target prediction.** On the refined TrueOT benchmark, trained on
 CHANGE-seq and fine-tuned on cellular GUIDE-seq with all benchmark guides
-excluded: AUPR 0.4274, bootstrap interval [0.341, 0.522]. That is above the
-<=0.237 ceiling reported for every prior published tool, and short of the
-0.535 held by the transfer-learning model that defines the state of the art.
-On bulge-containing sites, 0.2445 [0.112, 0.427] against <=0.045 for prior
-tools. Pooling five further cellular assays into the fine-tuning stage does
-not reliably improve on this, which took three attempts to establish and is
-the more interesting result.
+excluded: AUPR 0.4643 [0.373, 0.553] with `--crossfit 8`. The lower bound is
+above the <=0.237 ceiling reported for every prior published tool. The
+interval contains the 0.535 held by the transfer-learning model that defines
+the state of the art, so this neither reaches that mark nor is
+distinguishable from it on 100 positives. On bulge-containing sites, 0.2445
+[0.112, 0.427] without cross-fitting, against <=0.045 for prior tools.
+
+Those are two different configurations, which is the honest way to report it.
+Cross-fitting the stage-one feature improves the full benchmark by
++0.0369 [+0.0025, +0.0727] and makes bulge sites worse by
+0.0533 [0.0023, 0.1414], both established by a paired bootstrap. Pick by
+which subset you care about. Pooling five further cellular assays, or keeping
+every cellular negative instead of 30%, does not reliably improve anything,
+and establishing that took three attempts because the first two runs were
+measuring bugs of mine.
 
 **The quantum solver does not earn its place.** Across eight instances a
 swap-neighbourhood annealer is exactly optimal on all of them in 1.2 s, while
@@ -451,12 +459,42 @@ rather than a suggestive one. The direction matched the prediction, which is
 weak evidence that the mechanism is the one described.
 
 Bulge sites move the other way, and by enough to notice: 95.2% of replicates
-prefer the leaky feature there. One explanation fits both halves. Bulge rows
-are a minority of each guide's sites, so a stage-one model refitted without a
-fold of guides produces a noisier score for them, and a noisy feature is worse
-than an optimistic one. That is a hypothesis, not a finding. It predicts that
-the gap should shrink as the number of folds falls, which is a cheap thing to
-test and has not been tested here.
+prefer the leaky feature there.
+
+My first explanation for that was fold noise. Bulge rows are a minority of
+each guide's sites, so a stage-one model refitted without a fold of guides
+should produce a noisier score for them, and a noisy feature is worse than an
+optimistic one. That predicts the bulge harm shrinks as folds fall, since
+fewer folds hold out more guides per refit. Running the sweep refuted it:
+
+| folds | guides held out per refit | all sites | bulge only | mismatch only |
+|---|---|---|---|---|
+| 0 | none, in-sample | 0.4274 | 0.2445 | 0.4989 |
+| 2 | 36 of 72 | +0.0147 | -0.0444 | +0.0582 |
+| 4 | 18 of 72 | +0.0324 | -0.0657 | **+0.0755** |
+| 8 | 9 of 72 | **+0.0369** | **-0.0533** | **+0.0625** |
+
+Bold differences have paired intervals excluding zero.
+
+The bulge harm did shrink at two folds, but so did the mismatch gain, so the
+effects scale together rather than trading off. On the full benchmark the
+difference rises monotonically with fold count, and at eight folds it is the
+only configuration in this repository whose all-sites gain clears zero. The
+two subset columns peak at four folds and fall back at eight, which against
+intervals of roughly +-0.05 is flat rather than a trend. Reading a peak into
++0.0755 against +0.0625 would be reading noise.
+
+More folds means each refit trains on more guides, so its out-of-fold score
+is a closer stand-in for a genuinely unseen guide. That fits the monotone
+all-sites trend. It is an explanation for one column out of three and it does
+not account for the bulge direction at all.
+
+That pattern says the in-sample feature was genuinely helping bulge
+prediction. Stage two was exploiting stage one's memory of specific guides,
+and for bulge sites that memory transferred to the benchmark while for
+mismatch sites it did not. Why bulges in particular is not settled here. With
+27 active bulge sites and an interval spanning 0.25, the honest position is
+that the bulge column cannot carry a mechanism.
 
 Because the two subsets pull in opposite directions, the all-sites difference
 does not clear zero, and `--crossfit` is therefore off by default.

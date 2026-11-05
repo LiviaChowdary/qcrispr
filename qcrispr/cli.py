@@ -543,7 +543,15 @@ def cmd_compare(args) -> None:
         diff, low, high, wins = bootstrap_paired_difference(
             labels[mask], a[mask], b[mask], n_boot=args.bootstrap, seed=args.seed
         )
-        verdict = "clears zero" if low > 0 else "contains zero"
+        # Both tails. Testing only the positive one reports an established
+        # harm as undecided, which is the direction of error that flatters
+        # whatever is being proposed.
+        if low > 0:
+            verdict = "better, clears zero"
+        elif high < 0:
+            verdict = "WORSE, clears zero"
+        else:
+            verdict = "contains zero"
         print(
             f"{name:>14}  {int(labels[mask].sum()):7d}  {first:9.4f}  "
             f"{second:9.4f}  {diff:+.4f} [{low:+.4f},{high:+.4f}]  {wins:6.1%}"

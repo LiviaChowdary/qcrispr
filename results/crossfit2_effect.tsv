@@ -1,0 +1,4 @@
+subset	n_active	baseline_aupr	candidate_aupr	difference	low	high	win_fraction
+all	100	0.427354	0.442042	0.014687	-0.041975	0.068000	0.7200
+bulge only	27	0.244456	0.200077	-0.044379	-0.120871	0.031214	0.1420
+mismatch only	73	0.498938	0.557090	0.058152	-0.003205	0.117685	0.9700
