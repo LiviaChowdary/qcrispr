@@ -53,6 +53,36 @@ def encode_pair(aligned_guide: str, aligned_target: str) -> tuple[np.ndarray, np
     return guide, target
 
 
+def row_key(row) -> np.uint64:
+    """A stable 64-bit identity for one measured alignment.
+
+    Two pipelines reading the same CSVs keep different row sets: the tabular
+    loader drops alignments whose gap falls inside the PAM, the sequence
+    loader keeps them. So "same guides" does not mean "same rows", and
+    averaging or comparing two models' scores needs an explicit join rather
+    than an assumption about ordering. This has been got wrong three times in
+    this project, once on the benchmark itself.
+
+    CRC32 of the concatenated identity fields, in two halves, because Python's
+    built-in hash is salted per process and would not match across runs.
+    """
+    import zlib
+
+    payload = "\x1f".join(
+        (
+            row["sgRNA"],
+            row["chrom"],
+            row["Align.chromStart"],
+            row["Align.strand"],
+            row["Align.sgRNA"],
+            row["Align.off-target"],
+        )
+    ).encode()
+    low = zlib.crc32(payload) & 0xFFFFFFFF
+    high = zlib.crc32(payload[::-1]) & 0xFFFFFFFF
+    return np.uint64((high << 32) | low)
+
+
 def load_pairs(
     paths,
     label_column: str,
@@ -61,6 +91,7 @@ def load_pairs(
     seed: int = 0,
     exclude_guides: set[str] | None = None,
     dedupe: bool = True,
+    stats: dict | None = None,
 ):
     """Encode aligned pairs from the measured CSVs.
 
@@ -78,6 +109,7 @@ def load_pairs(
     guide_index: dict[str, int] = {}
     position: dict[tuple, int] = {}
     dropped: set[tuple] = set()
+    keys: list[np.uint64] = []
     skipped = 0
 
     for path in paths:
@@ -135,6 +167,11 @@ def load_pairs(
                 targets.append(t)
                 labels.append(label)
                 guide_ids.append(guide_index[guide])
+                keys.append(row_key(row))
+
+    if stats is not None:
+        stats["row_keys"] = np.asarray(keys, dtype=np.uint64)
+        stats["guides"] = len(guide_index)
 
     return (
         np.stack(guides) if guides else np.zeros((0, WINDOW), np.uint8),
@@ -465,3 +502,109 @@ def train_ranking(
         model.load_state_dict(best_state)
         log(f"  restored best step, val AUPR {best_score:.4f}")
     return model, best_score
+
+
+def cache_signature(
+    paths,
+    label_column: str,
+    threshold: float | None,
+    negative_rate: float,
+    seed: int,
+    exclude_guides: set[str] | None,
+    dedupe: bool,
+) -> str:
+    """Everything that changes what `load_pairs` returns, as one string.
+
+    A cache keyed on the filename alone is a loaded gun: change the negative
+    rate or the exclusion set, reload the old arrays, and the run trains on
+    data that does not match what it claims to. This project has already
+    produced one result from quietly corrupted training data, so the cache
+    refuses to load unless every input matches, including each file's size and
+    modification time.
+    """
+    import hashlib
+
+    parts = [
+        # Bump when the stored payload changes shape. Caches written before
+        # row keys existed contain no keys, and serving one would hand the
+        # caller silently empty identities rather than an error.
+        "v2",
+        label_column,
+        repr(threshold),
+        f"{negative_rate!r}",
+        str(seed),
+        str(int(dedupe)),
+        str(WINDOW),
+    ]
+    for path in sorted(str(p) for p in paths):
+        stat = Path(path).stat()
+        parts.append(f"{path}:{stat.st_size}:{int(stat.st_mtime)}")
+    guides = sorted(exclude_guides) if exclude_guides else []
+    parts.append(hashlib.sha256("|".join(guides).encode()).hexdigest()[:16])
+    return hashlib.sha256("||".join(parts).encode()).hexdigest()
+
+
+def load_pairs_cached(
+    cache_path,
+    paths,
+    label_column: str,
+    threshold: float | None = None,
+    negative_rate: float = 1.0,
+    seed: int = 0,
+    exclude_guides: set[str] | None = None,
+    dedupe: bool = True,
+    stats: dict | None = None,
+    log=print,
+):
+    """`load_pairs`, memoised on disk behind a signature check."""
+    signature = cache_signature(
+        paths, label_column, threshold, negative_rate, seed, exclude_guides, dedupe
+    )
+    cache = Path(cache_path) if cache_path else None
+
+    if cache is not None and cache.exists():
+        stored = np.load(cache, allow_pickle=False)
+        if str(stored["signature"]) == signature:
+            log(f"  loaded from cache {cache.name}")
+            if stats is not None:
+                stats["row_keys"] = stored["row_keys"]
+                stats["guides"] = int(stored["n_guides"])
+            return (
+                stored["guides"],
+                stored["targets"],
+                stored["labels"],
+                stored["guide_ids"],
+                [str(g) for g in stored["names"]],
+                int(stored["skipped"]),
+            )
+        log(f"  cache {cache.name} does not match these inputs, re-reading")
+
+    own_stats: dict = {}
+    result = load_pairs(
+        paths,
+        label_column,
+        threshold=threshold,
+        negative_rate=negative_rate,
+        seed=seed,
+        exclude_guides=exclude_guides,
+        dedupe=dedupe,
+        stats=own_stats,
+    )
+    if stats is not None:
+        stats.update(own_stats)
+    if cache is not None:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            cache,
+            signature=np.array(signature),
+            guides=result[0],
+            targets=result[1],
+            labels=result[2],
+            guide_ids=result[3],
+            names=np.array(result[4]),
+            skipped=np.array(result[5]),
+            row_keys=own_stats["row_keys"],
+            n_guides=np.array(own_stats["guides"]),
+        )
+        log(f"  wrote cache {cache.name}")
+    return result

@@ -15,10 +15,21 @@ external/
 data/cfd_mismatch.tsv
 data/cfd_pam.tsv
 
+# Memoised encoded pairs. Derived from the restricted third-party datasets and
+# hundreds of MB, so never committed. `data/*.npz` above does not match a
+# subdirectory, which is why this line exists separately.
+data/cache/
+
 # Generated artifacts: regenerate with `qcrispr demo-genome` and `qcrispr dataset`.
 data/demo_genome.fa
 data/demo_planted.tsv
 data/*.npz
+
+# Prediction dumps in subdirectories. `results/*.npz` below matches only
+# direct children, so a validation-split folder would otherwise be committed:
+# derived from the restricted third-party rows and tens of MB.
+results/val/
+results/val_s*/
 
 # Result tables are committed as the research record; prediction dumps are not.
 results/*.npz

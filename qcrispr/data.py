@@ -315,6 +315,7 @@ def load_aligned_csvs(
     guide_index: dict[str, int] = {}
     position: dict[tuple, int] = {}
     dropped: set[tuple] = set()
+    row_keys: list = []
     skipped = 0
     duplicates = 0
     upgraded = 0
@@ -401,6 +402,7 @@ def load_aligned_csvs(
                 labels.append(label)
                 bulges.append(n_bulges)
                 guide_ids.append(guide_index[guide])
+                row_keys.append(_row_key(row))
 
     if stats is not None:
         stats["duplicates"] = duplicates
@@ -409,6 +411,9 @@ def load_aligned_csvs(
         # In index order, so stats["guide_names"][guide_ids[i]] is row i's
         # guide. Cross-fitting needs to line guides up across two separate
         # calls, and the integer ids are only meaningful within one call.
+        # Same identity function the sequence loader uses, so the two row
+        # sets can be intersected instead of assumed equal.
+        stats["row_keys"] = np.asarray(row_keys, dtype=np.uint64)
         stats["guide_names"] = [
             g for g, _ in sorted(guide_index.items(), key=lambda kv: kv[1])
         ]
@@ -420,6 +425,13 @@ def load_aligned_csvs(
         np.asarray(guide_ids, dtype=np.int32),
         skipped,
     )
+
+
+def _row_key(row) -> "np.uint64":
+    """Shared with qcrispr.deep.row_key; see that docstring for why."""
+    from .deep import row_key
+
+    return row_key(row)
 
 
 def _read_measured(xlsx_path: str | Path) -> dict[tuple[str, str, int, str], float]:

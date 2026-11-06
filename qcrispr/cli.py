@@ -760,6 +760,22 @@ def cmd_select(args) -> None:
             y_ft[val_mask], predictions, n_boot=args.bootstrap, seed=args.seed
         )
         rows.append((objective, folds_k, point, low, high))
+        # Kept so configurations can be combined and compared on this split,
+        # which carries 834 positives against the benchmark's 100. A claim
+        # that cannot be settled on 100 positives read nine times may still
+        # be settled here, and nothing here has been used for a benchmark
+        # claim.
+        if args.save_predictions:
+            out_dir = Path(args.save_predictions)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            np.savez_compressed(
+                out_dir / f"val_trees_{objective}_crossfit{folds_k}.npz",
+                labels=y_ft[val_mask],
+                predictions=predictions,
+                bulges=ft_bulges[val_mask],
+                guide_ids=ft_guide_ids[val_mask],
+                row_keys=ft_stats["row_keys"][val_mask],
+            )
         print(
             f"{objective:>10}  {folds_k:>8}  {point:7.4f} [{low:.4f},{high:.4f}]"
         )
@@ -807,6 +823,7 @@ def cmd_deep(args) -> None:
         batch_positive_probability,
         build_model,
         load_pairs,
+        load_pairs_cached,
         pick_device,
         predict,
         train,
@@ -821,7 +838,9 @@ def cmd_deep(args) -> None:
     print(f"excluding {len(excluded)} benchmark guides from both training sources")
 
     print(f"\nloading biochemical pairs (keeping {args.negative_rate:.0%} of negatives)")
-    bio_g, bio_t, bio_y, _, bio_guides, bio_skipped = load_pairs(
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+    bio_g, bio_t, bio_y, _, bio_guides, bio_skipped = load_pairs_cached(
+        cache_dir / "pairs_biochemical.npz" if cache_dir else None,
         [args.train],
         "reads",
         threshold=args.threshold,
@@ -836,7 +855,9 @@ def cmd_deep(args) -> None:
     )
 
     print("loading cellular pairs")
-    cell_g, cell_t, cell_y, cell_ids, cell_guides, cell_skipped = load_pairs(
+    cell_stats: dict = {}
+    cell_g, cell_t, cell_y, cell_ids, cell_guides, cell_skipped = load_pairs_cached(
+        cache_dir / "pairs_cellular.npz" if cache_dir else None,
         args.finetune,
         "reads",
         threshold=args.finetune_threshold,
@@ -844,22 +865,34 @@ def cmd_deep(args) -> None:
         seed=args.seed,
         exclude_guides=excluded,
         dedupe=True,
+        stats=cell_stats,
     )
     print(
         f"  {cell_g.shape[0]:,} rows, {int(cell_y.sum()):,} active, "
         f"{len(cell_guides)} guides, {cell_skipped:,} skipped"
     )
 
+    # Three-way split, not two. Early stopping picks the best of several
+    # checkpoints BY scoring the validation set, so that set's score is a
+    # maximum over looks and is biased upward. Reporting it as a clean
+    # estimate is the same selection error as reading the benchmark nine
+    # times. Fold 0 stops training, fold 1 is never used for any decision
+    # and is the only honest number, and the rest trains.
     folds = guide_folds(len(cell_guides), args.splits, seed=args.seed)
-    held = folds[0]
-    val = np.isin(cell_ids, held)
-    fit = ~val
+    stop_guides, clean_guides = folds[0], folds[1]
+    val = np.isin(cell_ids, stop_guides)
+    clean = np.isin(cell_ids, clean_guides)
+    fit = ~(val | clean)
     print(
-        f"  validation: {len(held)} guides held out, {int(val.sum()):,} rows "
+        f"  early-stop fold: {len(stop_guides)} guides, {int(val.sum()):,} rows "
         f"with {int(cell_y[val].sum()):,} active"
     )
-    if cell_y[val].sum() == 0:
-        raise SystemExit("validation split has no active sites; raise --splits")
+    print(
+        f"  clean fold (no decisions taken on it): {len(clean_guides)} guides, "
+        f"{int(clean.sum()):,} rows with {int(cell_y[clean].sum()):,} active"
+    )
+    if cell_y[val].sum() == 0 or cell_y[clean].sum() == 0:
+        raise SystemExit("a split has no active sites; raise --splits")
     validation = (cell_g[val], cell_t[val], cell_y[val])
 
     print("\nstage one, biochemical")
@@ -919,6 +952,35 @@ def cmd_deep(args) -> None:
         )
     print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
 
+    from .evaluate import average_precision as _ap
+
+    clean_scores = predict(model, cell_g[clean], cell_t[clean], device)
+    print(
+        f"  clean-fold AUPR {_ap(cell_y[clean], clean_scores):.4f} "
+        f"(no decision was taken on this fold; the early-stop fold's "
+        f"{val_score:.4f} is a maximum over checkpoints)"
+    )
+
+    if args.save_predictions:
+        out_dir = Path(args.save_predictions)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        for tag, mask, scores in (
+            ("stop", val, predict(model, cell_g[val], cell_t[val], device)),
+            ("clean", clean, clean_scores),
+        ):
+            bulge_mask = (cell_g[mask] == 4).any(axis=1) | (
+                cell_t[mask] == 4
+            ).any(axis=1)
+            np.savez_compressed(
+                out_dir / f"{tag}_cnn_{args.loss}.npz",
+                labels=cell_y[mask],
+                predictions=scores,
+                bulges=bulge_mask.astype(np.int16),
+                guide_ids=cell_ids[mask],
+                row_keys=cell_stats["row_keys"][mask],
+            )
+        print(f"  wrote stop-fold and clean-fold predictions to {out_dir}")
+
     print("\nreading the benchmark, once")
     test_g, test_t, test_y, _, _, test_skipped = load_pairs(
         [args.test], "label", threshold=None, dedupe=False
@@ -964,6 +1026,135 @@ def cmd_deep(args) -> None:
         for name, n, active, point, low, high in rows:
             handle.write(f"{name}\t{n}\t{active}\t{point:.6f}\t{low:.6f}\t{high:.6f}\n")
     print(f"\nwrote {out} and {out.with_suffix('.predictions.npz')}")
+
+
+def cmd_pssm(args) -> None:
+    """Fit the position-specific substitution model and test once.
+
+    Three training sets are fitted and compared on held-out cellular guides:
+    biochemical only, which has 67,805 positives; cellular only, which has the
+    1,633 the benchmark resembles; and both pooled. The choice is made on
+    validation, so the benchmark is read once for whichever wins.
+
+    There are 864 coefficients. Cellular alone offers under two positives per
+    coefficient, which is why the better-powered biochemical fit is a real
+    candidate despite the assay shift rather than an obvious loser.
+    """
+    from .data import guides_in_csv
+    from .deep import load_pairs_cached
+    from .evaluate import average_precision, bootstrap_average_precision, guide_folds
+    from .pssm import design_matrix, fit, score
+
+    excluded = guides_in_csv(args.test)
+    print(f"excluding {len(excluded)} benchmark guides from every training source")
+    cache_dir = Path(args.cache_dir) if args.cache_dir else None
+
+    print(f"\nloading biochemical pairs (keeping {args.negative_rate:.0%} of negatives)")
+    bio_stats: dict = {}
+    bio_g, bio_t, bio_y, _, _, _ = load_pairs_cached(
+        cache_dir / "pairs_biochemical.npz" if cache_dir else None,
+        [args.train], "reads", threshold=args.threshold,
+        negative_rate=args.negative_rate, seed=args.seed,
+        exclude_guides=excluded, dedupe=False, stats=bio_stats,
+    )
+    print(f"  {bio_g.shape[0]:,} rows, {int(bio_y.sum()):,} active")
+
+    print("loading cellular pairs")
+    cell_stats: dict = {}
+    cell_g, cell_t, cell_y, cell_ids, cell_guides, _ = load_pairs_cached(
+        cache_dir / "pairs_cellular.npz" if cache_dir else None,
+        args.finetune, "reads", threshold=args.finetune_threshold,
+        negative_rate=args.finetune_negative_rate, seed=args.seed,
+        exclude_guides=excluded, dedupe=True, stats=cell_stats,
+    )
+    print(f"  {cell_g.shape[0]:,} rows, {int(cell_y.sum()):,} active, {len(cell_guides)} guides")
+
+    held = guide_folds(len(cell_guides), args.splits, seed=args.seed)[0]
+    val = np.isin(cell_ids, held)
+    fit_mask = ~val
+    print(
+        f"  validation: {len(held)} guides held out, {int(val.sum()):,} rows "
+        f"with {int(cell_y[val].sum()):,} active"
+    )
+
+    print("\nbuilding sparse design matrices")
+    x_bio = design_matrix(bio_g, bio_t)
+    x_cell = design_matrix(cell_g, cell_t)
+    x_val, y_val = x_cell[val], cell_y[val]
+
+    from scipy import sparse
+
+    candidates = {
+        "biochemical": (x_bio, bio_y),
+        "cellular": (x_cell[fit_mask], cell_y[fit_mask]),
+        "pooled": (
+            sparse.vstack([x_bio, x_cell[fit_mask]], format="csr"),
+            np.concatenate([bio_y, cell_y[fit_mask]]),
+        ),
+    }
+
+    rows, fitted = [], {}
+    print(f"\n{'training set':>14}  {'rows':>12}  {'active':>8}  {'validation AUPR':>24}")
+    for name, (x, y) in candidates.items():
+        model = fit(x, y, max_iter=args.max_iter, C=args.C, seed=args.seed,
+                    log=lambda *a: None)
+        point, low, high = bootstrap_average_precision(
+            y_val, score(model, x_val), n_boot=args.bootstrap, seed=args.seed
+        )
+        rows.append((name, x.shape[0], int(y.sum()), point, low, high))
+        fitted[name] = model
+        print(f"{name:>14}  {x.shape[0]:12,}  {int(y.sum()):8,}  "
+              f"{point:7.4f} [{low:.4f},{high:.4f}]")
+
+    best = max(rows, key=lambda r: r[3])
+    print(f"\nselected on held-out cellular guides: {best[0]}, val AUPR {best[3]:.4f}")
+
+    if args.save_predictions:
+        out_dir = Path(args.save_predictions)
+        out_dir.mkdir(parents=True, exist_ok=True)
+        val_bulges = (cell_g[val] == 4).any(axis=1) | (cell_t[val] == 4).any(axis=1)
+        np.savez_compressed(
+            out_dir / "val_pssm.npz",
+            labels=y_val, predictions=score(fitted[best[0]], x_val),
+            bulges=val_bulges.astype(np.int16), guide_ids=cell_ids[val],
+            row_keys=cell_stats["row_keys"][val],
+        )
+        print(f"  wrote validation predictions to {out_dir}")
+
+    print("\nreading the benchmark, once")
+    test_stats: dict = {}
+    test_g, test_t, test_y, _, _, _ = load_pairs_cached(
+        None, [args.test], "label", threshold=None, dedupe=False, stats=test_stats
+    )
+    x_test = design_matrix(test_g, test_t)
+    predictions = score(fitted[best[0]], x_test)
+    bulges = (test_g == 4).any(axis=1) | (test_t == 4).any(axis=1)
+    print(f"  {test_g.shape[0]:,} rows, {int(test_y.sum()):,} active")
+
+    out = Path(args.out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        out.with_suffix(".predictions.npz"),
+        labels=test_y, predictions=predictions,
+        cfd=np.zeros_like(predictions), bulges=bulges.astype(np.int16),
+        row_keys=test_stats["row_keys"],
+    )
+    print()
+    print(f"{'subset':>14}  {'n':>8}  {'active':>7}  {'model AUPR':>24}")
+    with open(out, "w") as handle:
+        handle.write("subset\tn\tn_active\tmodel_aupr\tlow\thigh\n")
+        for name, mask in (("all", np.ones(test_y.size, bool)),
+                           ("bulge only", bulges), ("mismatch only", ~bulges)):
+            if test_y[mask].sum() == 0:
+                continue
+            a, lo, hi = bootstrap_average_precision(
+                test_y[mask], predictions[mask], n_boot=args.bootstrap, seed=args.seed
+            )
+            print(f"{name:>14}  {int(mask.sum()):>8,}  {int(test_y[mask].sum()):>7}  "
+                  f"{a:7.4f} [{lo:.4f},{hi:.4f}]")
+            handle.write(f"{name}\t{int(mask.sum())}\t{int(test_y[mask].sum())}"
+                         f"\t{a:.6f}\t{lo:.6f}\t{hi:.6f}\n")
+    print(f"\nwrote {out}")
 
 
 def cmd_bulges(args) -> None:
@@ -1480,6 +1671,36 @@ def build_parser() -> argparse.ArgumentParser:
     t.add_argument("--out", default=str(ROOT / "results" / "trueot.tsv"))
     t.set_defaults(func=cmd_trueot)
 
+    ps = sub.add_parser(
+        "pssm", help="fit the position-specific substitution model and test once"
+    )
+    ps.add_argument(
+        "--train",
+        default=str(
+            ROOT / "external" / "crispr_bulge" / "datasets" / "CHANGEseq"
+            / "include_on_targets" / "CHANGEseq_CR_Lazzarotto_2020_dataset.csv"
+        ),
+    )
+    ps.add_argument(
+        "--test",
+        default=str(ROOT / "external" / "crispr_bulge" / "datasets" / "Refined_TrueOT.csv"),
+    )
+    ps.add_argument("--finetune", nargs="+", required=True, metavar="CSV")
+    ps.add_argument("--threshold", type=float, default=100.0)
+    ps.add_argument("--finetune-threshold", dest="finetune_threshold", type=float, default=0.0)
+    ps.add_argument("--negative-rate", dest="negative_rate", type=float, default=0.3)
+    ps.add_argument("--finetune-negative-rate", dest="finetune_negative_rate",
+                    type=float, default=1.0)
+    ps.add_argument("--max-iter", dest="max_iter", type=int, default=30)
+    ps.add_argument("--C", type=float, default=1.0)
+    ps.add_argument("--splits", type=int, default=4)
+    ps.add_argument("--cache-dir", dest="cache_dir", default=str(ROOT / "data" / "cache"))
+    ps.add_argument("--save-predictions", dest="save_predictions", default=None, metavar="DIR")
+    ps.add_argument("--bootstrap", type=int, default=500)
+    ps.add_argument("--seed", type=int, default=0)
+    ps.add_argument("--out", default=str(ROOT / "results" / "pssm.tsv"))
+    ps.set_defaults(func=cmd_pssm)
+
     dp = sub.add_parser("deep", help="train the sequence model and test once")
     dp.add_argument(
         "--train",
@@ -1543,9 +1764,26 @@ def build_parser() -> argparse.ArgumentParser:
     dp.add_argument("--width", type=int, default=128)
     dp.add_argument("--dropout", type=float, default=0.2)
     dp.add_argument("--splits", type=int, default=4)
+    dp.add_argument(
+        "--cache-dir",
+        dest="cache_dir",
+        default=str(ROOT / "data" / "cache"),
+        help=(
+            "where to memoise the encoded pairs. Keyed on a signature over "
+            "every input that changes them, so a stale cache is re-read "
+            "rather than served; pass an empty string to disable"
+        ),
+    )
     dp.add_argument("--device", default="auto")
     dp.add_argument("--bootstrap", type=int, default=500)
     dp.add_argument("--seed", type=int, default=0)
+    dp.add_argument(
+        "--save-predictions",
+        dest="save_predictions",
+        default=None,
+        metavar="DIR",
+        help="write the validation-split predictions here, for ensembling",
+    )
     dp.add_argument("--out", default=str(ROOT / "results" / "deep.tsv"))
     dp.set_defaults(func=cmd_deep)
 
@@ -1594,6 +1832,13 @@ def build_parser() -> argparse.ArgumentParser:
     sel.add_argument("--bootstrap", type=int, default=500)
     sel.add_argument("--seed", type=int, default=0)
     sel.add_argument("--out", default=None)
+    sel.add_argument(
+        "--save-predictions",
+        dest="save_predictions",
+        default=None,
+        metavar="DIR",
+        help="write each configuration's validation predictions here",
+    )
     sel.set_defaults(func=cmd_select)
 
     rs = sub.add_parser(

@@ -1660,3 +1660,139 @@ def test_stratified_batches_hold_the_requested_composition():
     # Negatives are drawn without replacement inside a batch.
     for index in batches:
         assert np.unique(index[8:]).size == 64
+
+
+def test_the_pair_cache_refuses_to_load_when_inputs_change(tmp_path):
+    """A cache keyed loosely is worse than no cache.
+
+    Changing the negative rate, the threshold or the exclusion set changes
+    what load_pairs returns. If the cache served stale arrays the run would
+    train on data that does not match what it reports, which has happened in
+    this project once already and cost a retracted result.
+    """
+    from qcrispr.deep import cache_signature, load_pairs_cached
+
+    path = _write_aligned(
+        tmp_path / "a.csv",
+        [
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 40.0, start=1000),
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCTGG", 0.0, start=2000),
+            _aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 0.0, start=3000),
+        ],
+    )
+    base = dict(
+        paths=[path],
+        label_column="reads",
+        threshold=0.0,
+        negative_rate=1.0,
+        seed=0,
+        exclude_guides=None,
+        dedupe=True,
+    )
+    signature = cache_signature(**base)
+
+    # Every input that matters must move the signature.
+    assert cache_signature(**{**base, "negative_rate": 0.5}) != signature
+    assert cache_signature(**{**base, "threshold": 100.0}) != signature
+    assert cache_signature(**{**base, "exclude_guides": {GUIDE_B}}) != signature
+    assert cache_signature(**{**base, "dedupe": False}) != signature
+    assert cache_signature(**{**base, "seed": 1}) != signature
+    # And an identical call must not.
+    assert cache_signature(**base) == signature
+
+    cache = tmp_path / "pairs.npz"
+    first = load_pairs_cached(cache, log=lambda *a: None, **base)
+    assert cache.exists()
+    second = load_pairs_cached(cache, log=lambda *a: None, **base)
+    assert np.array_equal(first[0], second[0])
+    assert np.array_equal(first[2], second[2])
+    assert first[4] == second[4]
+
+    # A changed exclusion set must bypass the cache, not reuse it.
+    excluded = load_pairs_cached(
+        cache, log=lambda *a: None, **{**base, "exclude_guides": {GUIDE_B}}
+    )
+    assert excluded[0].shape[0] == 2, "cache served rows for an excluded guide"
+
+
+def test_both_loaders_agree_on_row_identity(tmp_path):
+    """The join key that makes cross-pipeline comparison possible at all.
+
+    The tabular loader drops alignments whose gap lands inside the PAM; the
+    sequence loader keeps them. So the two row sets differ and any comparison
+    or ensemble between the pipelines must intersect on identity rather than
+    assume the orders line up. Row mismatch has invalidated three comparisons
+    in this project already, including one on the benchmark itself.
+    """
+    from qcrispr.data import load_aligned_csvs
+    from qcrispr.deep import load_pairs, row_key
+
+    rows = [
+        _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 40.0, chrom="chr1", start=1000),
+        _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCTGG", 0.0, chrom="chr7", start=2000),
+        _aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 9.0, chrom="chr3", start=3000),
+    ]
+    path = _write_aligned(tmp_path / "a.csv", rows)
+
+    tab_stats: dict = {}
+    load_aligned_csvs([path], "reads", threshold=0.0, dedupe=True, stats=tab_stats)
+    seq_stats: dict = {}
+    load_pairs([path], "reads", threshold=0.0, dedupe=True, stats=seq_stats)
+
+    assert tab_stats["row_keys"].size == 3
+    assert np.array_equal(tab_stats["row_keys"], seq_stats["row_keys"])
+    # Distinct rows must get distinct keys.
+    assert np.unique(tab_stats["row_keys"]).size == 3
+
+    # The key is deterministic across calls, not salted per process.
+    repeat: dict = {}
+    load_pairs([path], "reads", threshold=0.0, dedupe=True, stats=repeat)
+    assert np.array_equal(repeat["row_keys"], seq_stats["row_keys"])
+
+    # Every identity field must move the key.
+    base = {
+        "sgRNA": GUIDE_A,
+        "chrom": "chr1",
+        "Align.chromStart": "1000",
+        "Align.strand": "+",
+        "Align.sgRNA": GUIDE_A,
+        "Align.off-target": "GACCCTGTCCACCCCACCTCAGG",
+    }
+    reference = row_key(base)
+    for field in base:
+        altered = dict(base)
+        altered[field] = altered[field] + "X"
+        assert row_key(altered) != reference, f"{field} does not affect the key"
+
+
+def test_the_cache_returns_row_keys_on_a_hit(tmp_path):
+    """A cache hit must populate stats as fully as a cache miss.
+
+    Row keys were added after the cache existed, so a stale cache would have
+    returned no keys at all and any join built on them would have silently
+    matched nothing. The signature carries a format tag for exactly this.
+    """
+    from qcrispr.deep import load_pairs_cached
+
+    path = _write_aligned(
+        tmp_path / "a.csv",
+        [
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 40.0, start=1000),
+            _aligned_row(GUIDE_B, "AAACATAAAGCATAGACTGCAAA", 0.0, start=2000),
+        ],
+    )
+    cache = tmp_path / "pairs.npz"
+    kwargs = dict(
+        paths=[path], label_column="reads", threshold=0.0, negative_rate=1.0,
+        seed=0, exclude_guides=None, dedupe=True, log=lambda *a: None,
+    )
+
+    miss_stats: dict = {}
+    load_pairs_cached(cache, stats=miss_stats, **kwargs)
+    hit_stats: dict = {}
+    load_pairs_cached(cache, stats=hit_stats, **kwargs)
+
+    assert "row_keys" in hit_stats, "a cache hit returned no row keys"
+    assert np.array_equal(hit_stats["row_keys"], miss_stats["row_keys"])
+    assert hit_stats["guides"] == miss_stats["guides"] == 2
+    assert hit_stats["row_keys"].size == 2
