@@ -21,7 +21,22 @@ decorrelation comes from.
 
 It is deliberately weak on its own. A purely additive model cannot express
 that two adjacent mismatches are worse than two distant ones, which both other
-families can. Being wrong in a different direction is the point.
+families can. Being wrong in a different direction was the point.
+
+MEASURED OUTCOME, recorded here because it refutes the reasoning above. The
+family is weak as expected, 0.3342 against 0.4642 for the trees and 0.5006 for
+the CNN, and nearly blind to bulges at 0.0404 since a gap shifts every
+downstream position. But it is NOT decorrelated from the CNN: Spearman 0.4906,
+against 0.1707 between the trees and the CNN. So the dominant learnable signal
+here is additive position-specific substitution, which a convolution largely
+rediscovers, and the CNN's advantage over CFD is better-fitted additive weights
+rather than interaction modelling.
+
+Adding it to the two-family ensemble therefore dilutes: 0.5148 against 0.5360.
+Equal-weight averaging assumes exchangeable components of comparable variance,
+which a 0.33 model and a 0.50 model are not. Kept in the repository as a
+measured negative result and as the learned analogue of CFD, not as part of the
+recommended configuration.
 """
 
 from __future__ import annotations
@@ -63,8 +78,9 @@ def fit(x, y, *, max_iter: int = 30, C: float = 1.0, seed: int = 0, log=print):
     """
     from sklearn.linear_model import LogisticRegression
 
+    # No explicit penalty: it is deprecated in sklearn 1.8 in favour of
+    # l1_ratio, and l1_ratio=0 is the L2 default this wants anyway.
     model = LogisticRegression(
-        penalty="l2",
         C=C,
         class_weight="balanced",
         solver="liblinear",
