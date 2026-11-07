@@ -602,6 +602,58 @@ of them active, so no positive was lost. Predictions are saved to
 `results/trueot_predictions.npz` so the metric can be re-analysed without
 retraining.
 
+## The clean fold: what survives when nothing is selected on it
+
+Every number above is measured on a set that was used for some choice. The
+benchmark has been read many times and configurations were picked by it. The
+cellular validation split chose the training step and the cross-fit setting.
+So both pipelines now hold out a third fold of guides: excluded from stage one
+and stage two, with no early stopping, no configuration choice and no
+threshold taken on it. 376 positives.
+
+| model | all | bulge only | mismatch only |
+|---|---|---|---|
+| trees | 0.5077 [0.4592, 0.5563] | 0.2199 | 0.5606 |
+| **sequence CNN** | **0.6548 [0.6112, 0.6962]** | 0.4875 | 0.6859 |
+| equal-weight ensemble | 0.6346 [0.5886, 0.6767] | 0.4415 | 0.6695 |
+
+| comparison | difference, 98.33% | replicates favouring |
+|---|---|---|
+| CNN vs trees | **+0.1472 [+0.0955, +0.1985]** | 100.0% |
+| ensemble vs CNN | -0.0203 [-0.0514, +0.0108] | 6.5% |
+| discriminant-weighted vs CNN | -0.0148 [-0.0447, +0.0145] | 11.2% |
+
+The sequence model beats the trees by 0.147 and the intervals do not overlap.
+That is the one model comparison in this repository measured on data that
+decided nothing, and it is the result to trust over the benchmark's near-tie.
+
+Ensembling does not help here, and weighting by relative discriminant does not
+rescue it. Neither loss clears zero, so neither is established, but both point
+the same way.
+
+### Why the benchmark and the clean fold disagree about ensembling
+
+On the benchmark the ensemble gained: 0.5360 against 0.5006 for the CNN. On
+the clean fold it lost: 0.6346 against 0.6548. That is not a contradiction once
+the weighting theory is applied.
+
+For two rankers with correlation rho and class separations mu_1, mu_2 on a
+probit scale, the variance-minimising weight is proportional to the Fisher
+direction, and equal weighting is optimal only when mu_1 = mu_2. On the
+benchmark the two models are close, 0.4642 and 0.5006, so equal weight sits
+near the optimum. On the clean fold they are far apart, 0.5077 and 0.6548, so
+equal weight over-weights the weaker component and dilutes.
+
+Measured Spearman between the two on the clean fold is +0.0063, essentially
+independent, which makes the optimal weight close to proportional to
+discriminant and the equal-weight penalty largest.
+
+So whether to ensemble is not a fixed property of these two models. It depends
+on their relative quality on the distribution being scored, and that differs
+between the cellular folds and the benchmark. The defensible recommendation is
+the sequence model alone, with the ensemble reported as measured rather than
+recommended.
+
 ## Eight configurations, one hundred positives
 
 Every result above was measured against the same refined TrueOT benchmark,

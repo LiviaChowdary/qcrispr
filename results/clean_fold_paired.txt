@@ -1,0 +1,10 @@
+clean fold, 376 positives
+trees 0.5077  CNN 0.6548  equal-weight 0.6346
+theory weight w_trees=0.437 -> 0.6400
+
+  CNN vs trees      95%     +0.1472 [+0.1038,+0.1895]  100.0%  better, clears zero
+  CNN vs trees      98.33%  +0.1472 [+0.0955,+0.1985]  100.0%  better, clears zero
+  ensemble vs CNN   95%     -0.0203 [-0.0450,+0.0056]   6.5%  contains zero
+  ensemble vs CNN   98.33%  -0.0203 [-0.0514,+0.0108]   6.5%  contains zero
+  weighted vs CNN   95%     -0.0148 [-0.0385,+0.0094]  11.2%  contains zero
+  weighted vs CNN   98.33%  -0.0148 [-0.0447,+0.0145]  11.2%  contains zero

@@ -678,14 +678,24 @@ def cmd_select(args) -> None:
     print(f"  {len(ft_records):,} rows, {int(y_ft.sum()):,} active, {n_guides} guides")
 
     # One fold of guides becomes the validation set.
+    # The same three-way split the sequence model uses, so the two pipelines
+    # can be compared on a fold neither took a decision on. Fold 0 selects the
+    # configuration, fold 1 is touched by nothing, the remainder trains.
+    # Without this the trees would train on fold 1, and a comparison there
+    # would hand them a fold they had already seen.
     folds = guide_folds(n_guides, args.splits, seed=args.seed)
-    held = folds[0]
+    held, clean = folds[0], folds[1]
     val_mask = np.isin(ft_guide_ids, held)
-    fit_mask = ~val_mask
+    clean_mask = np.isin(ft_guide_ids, clean)
+    fit_mask = ~(val_mask | clean_mask)
     print(
         f"\nvalidation split: {len(held)} of {n_guides} guides held out, "
         f"{int(val_mask.sum()):,} rows with {int(y_ft[val_mask].sum()):,} active; "
         f"{int(fit_mask.sum()):,} rows for stage two"
+    )
+    print(
+        f"clean fold, no decisions taken on it: {len(clean)} guides, "
+        f"{int(clean_mask.sum()):,} rows with {int(y_ft[clean_mask].sum()):,} active"
     )
     if y_ft[val_mask].sum() == 0:
         raise SystemExit("validation split has no active sites; raise --splits")
@@ -699,11 +709,13 @@ def cmd_select(args) -> None:
     # benchmark look like the best on validation by 0.03. Validation has to
     # reproduce the test set's conditions or it selects for the wrong thing.
     held_guides = {ft_stats["guide_names"][i] for i in held}
-    stage_one_excluded = set(excluded) | held_guides
+    clean_guides = {ft_stats["guide_names"][i] for i in clean}
+    stage_one_excluded = set(excluded) | held_guides | clean_guides
     print(
         f"\nloading biochemical training set ({args.negative_rate:.0%} of "
         f"negatives), excluding {len(stage_one_excluded)} guides: "
-        f"{len(excluded)} benchmark plus {len(held_guides)} validation"
+        f"{len(excluded)} benchmark, {len(held_guides)} selection, "
+        f"{len(clean_guides)} clean"
     )
     train_stats: dict = {}
     train_records, y_train, _, train_guide_ids, _ = load_aligned_csvs(
@@ -768,14 +780,18 @@ def cmd_select(args) -> None:
         if args.save_predictions:
             out_dir = Path(args.save_predictions)
             out_dir.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(
-                out_dir / f"val_trees_{objective}_crossfit{folds_k}.npz",
-                labels=y_ft[val_mask],
-                predictions=predictions,
-                bulges=ft_bulges[val_mask],
-                guide_ids=ft_guide_ids[val_mask],
-                row_keys=ft_stats["row_keys"][val_mask],
-            )
+            for tag, mask, scored in (
+                ("stop", val_mask, predictions),
+                ("clean", clean_mask, score_two(stage_two, stacked[clean_mask])),
+            ):
+                np.savez_compressed(
+                    out_dir / f"{tag}_trees_{objective}_crossfit{folds_k}.npz",
+                    labels=y_ft[mask],
+                    predictions=scored,
+                    bulges=ft_bulges[mask],
+                    guide_ids=ft_guide_ids[mask],
+                    row_keys=ft_stats["row_keys"][mask],
+                )
         print(
             f"{objective:>10}  {folds_k:>8}  {point:7.4f} [{low:.4f},{high:.4f}]"
         )

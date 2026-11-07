@@ -1,0 +1,15 @@
+CLEAN FOLD: 641,281 matched rows, 376 positives
+no decision of any kind was taken on these guides
+
+spearman trees vs CNN: +0.0063
+
+     model                       all     bulge   mismatch
+     trees   0.5077 [0.4592,0.5563]    0.2199     0.5606
+       CNN   0.6548 [0.6112,0.6962]    0.4875     0.6859
+  ensemble   0.6346 [0.5886,0.6767]    0.4415     0.6695
+
+paired, family of 3 comparisons on a fold never read before
+  CNN vs trees       95%     +0.1472 [+0.1038,+0.1893]  100.0%  better, clears zero
+  CNN vs trees       98.33%  +0.1472 [+0.0963,+0.1979]  100.0%  better, clears zero
+  ensemble vs trees  95%     +0.1269 [+0.1006,+0.1535]  100.0%  better, clears zero
+  ensemble vs trees  98.33%  +0.1269 [+0.0961,+0.1612]  100.0%  better, clears zero
