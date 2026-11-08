@@ -1070,23 +1070,24 @@ def train_graded(
     Read counts are already in the target-distribution data and currently
     thrown away by `label = reads > 0`.
 
-    MEASURED OUTCOME: clearly worse, and the mechanism is exact. On the matched
-    clean fold, 376 positives, same seed: 0.4714 against 0.6548 for binary
-    ranking, a paired -0.1834 [-0.2179, -0.1483] with 0% of replicates
-    favouring it. That is 2.3x the measured seed sd of 0.0381, so not luck.
+    MEASURED OUTCOME: it helps. On the matched clean fold, 376 positives, same
+    seed, with the stage-one leak fixed: 0.5178 against 0.4525 for binary
+    ranking, a paired +0.0653 [+0.0380, +0.0915] with 100% of replicates
+    favouring it, clearing zero at the Bonferroni level for four comparisons.
 
-    Why: AP counts every positive equally, each contributing 1/P regardless of
-    read count. Graded gains weight a 2,000-read site log1p(2000)/log1p(1) =
-    11.4x more than a 1-read site, so the model optimises the ordering of
-    strong sites and neglects weak positives, while AP needs all 376 ranked
-    high. The supervision is richer AND mis-weighted relative to the metric,
-    and the mis-weighting costs more than the richness gains.
+    THIS DOCSTRING PREVIOUSLY SAID THE OPPOSITE, with a confident mechanism
+    attached, and both were wrong. The earlier measurement had cmd_deep loading
+    the biochemical corpus before the guide split, so stage one trained on the
+    evaluation guides. Under that leak graded reading scored 0.4714 against
+    0.6548 and looked decisively worse, and the explanation written here was
+    that AP counts positives equally while log-reads over-weight strong sites.
+    That was an explanation for an artifact.
 
-    So thresholding reads to a binary label is not lossy for this metric, it is
-    correct for it. That is counterintuitive and is the reason to record it.
-    A graded target would be right for a metric that rewards magnitude, such as
-    Spearman against reads, which this repository reports separately for bulge
-    sites.
+    Two lessons. The leak did not affect the two losses equally, so the common
+    assumption that a shared confound cancels in a difference is false here:
+    the verdict inverted from -0.1834 to +0.0653. And a plausible mechanism is
+    not evidence. The mechanism above was arithmetically true (log1p(2000) is
+    11.4x log1p(1)) and still did not describe what was happening.
     """
     import torch
 

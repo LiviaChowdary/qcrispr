@@ -1,0 +1,24 @@
+CLEAN FOLD, stage-one leak fixed. 641,281 rows, 376 positives.
+No selection, no early stopping, no threshold taken on these guides.
+
+  trees                   0.5077 [0.4592,0.5563]  bulge 0.2199  mismatch 0.5606
+  CNN binary, 3 seeds     0.5396 [0.4942,0.5867]  bulge 0.3617  mismatch 0.5756
+  CNN graded, 3 seeds     0.5529 [0.5070,0.6004]  bulge 0.3739  mismatch 0.5896
+  trees + binary          0.5648 [0.5211,0.6127]  bulge 0.3527  mismatch 0.6047
+  trees + graded          0.5714 [0.5269,0.6192]  bulge 0.3480  mismatch 0.6136
+  all three               0.5683 [0.5242,0.6156]  bulge 0.3778  mismatch 0.6070
+
+per-seed, to show spread:
+  binary: [0.4525 0.525  0.5823]  mean 0.5199  sd 0.0651
+  graded: [0.5178 0.5355 0.5384]  mean 0.5305  sd 0.0111
+
+correlations (why averaging pays):
+  trees vs CNN binary  +0.0400
+  trees vs CNN graded  +0.0733
+  binary vs graded     +0.7158
+
+paired, Bonferroni over 6 comparisons on this fold (alpha 0.00833):
+  trees+graded vs trees          +0.0637 [+0.0292,+0.0995]  100.0%  better, clears zero
+  trees+graded vs CNN binary 3   +0.0318 [+0.0028,+0.0592]  99.9%  better, clears zero
+  trees+graded vs CNN graded 3   +0.0185 [-0.0079,+0.0441]  97.4%  contains zero
+  trees+graded vs trees+binary   +0.0066 [-0.0073,+0.0195]  88.9%  contains zero

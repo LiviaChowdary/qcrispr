@@ -602,6 +602,66 @@ of them active, so no positive was lost. Predictions are saved to
 `results/trueot_predictions.npz` so the metric can be re-analysed without
 retraining.
 
+## Best configuration, measured on data that decided nothing
+
+Clean fold, 641,281 rows, 376 positives, stage-one leak fixed, no selection or
+early stopping or thresholding taken on these guides.
+
+| configuration | AUPR | bulge | mismatch |
+|---|---|---|---|
+| trees | 0.5077 [0.4592, 0.5563] | 0.2199 | 0.5606 |
+| CNN binary, 3 seeds | 0.5396 [0.4942, 0.5867] | 0.3617 | 0.5756 |
+| CNN graded, 3 seeds | 0.5529 [0.5070, 0.6004] | 0.3739 | 0.5896 |
+| trees + binary | 0.5648 [0.5211, 0.6127] | 0.3527 | 0.6047 |
+| **trees + graded** | **0.5714 [0.5269, 0.6192]** | 0.3480 | 0.6136 |
+| all three | 0.5683 [0.5242, 0.6156] | 0.3778 | 0.6070 |
+
+Paired against the best alternatives, Bonferroni over the six comparisons made
+on this fold:
+
+| comparison | difference | verdict |
+|---|---|---|
+| trees+graded vs trees | +0.0637 [+0.0292, +0.0995] | established |
+| trees+graded vs CNN binary | +0.0318 [+0.0028, +0.0592] | established |
+| trees+graded vs CNN graded alone | +0.0185 [-0.0079, +0.0441] | contains zero |
+| trees+graded vs trees+binary | +0.0066 [-0.0073, +0.0195] | contains zero |
+
+So the ensemble is established over the trees and over binary-trained CNNs. It
+is NOT established over a graded CNN on its own, nor over the binary ensemble.
+The honest recommendation is trees + graded CNN, with the caveat that the last
+two increments are not separable at this sample size.
+
+### What graded supervision actually does: it reduces variance
+
+Per seed, on the same fold:
+
+| | seeds | mean | sd |
+|---|---|---|---|
+| binary ranking | 0.4525, 0.5250, 0.5823 | 0.5199 | 0.0651 |
+| graded reads | 0.5178, 0.5355, 0.5384 | 0.5305 | **0.0111** |
+
+The means differ by 0.011. The standard deviations differ by a factor of six.
+Graded supervision is not finding a better optimum, it is finding the same one
+reliably, which is what 789,396 positive-positive orderings buy over 1,257
+binary labels: a much better conditioned objective.
+
+That also corrects an earlier number in this file. A single-seed comparison put
+graded ahead by +0.0653, but seed 0 of the binary runs was the unlucky 0.4525,
+so most of that gap was initialisation rather than supervision.
+
+### Why averaging pays
+
+| pair | spearman |
+|---|---|
+| trees vs CNN binary | +0.0400 |
+| trees vs CNN graded | +0.0733 |
+| CNN binary vs CNN graded | +0.7158 |
+
+The trees and either CNN are close to independent, so averaging them reduces
+variance substantially. The two CNN variants correlate at 0.72, so graded
+training contributes stability rather than diversity. The two gains have
+different sources, which is why they partly compose.
+
 ## Reinstated: the two-model ensemble, established on uncontaminated data
 
 The ensemble recommendation was withdrawn earlier in this file on the strength
