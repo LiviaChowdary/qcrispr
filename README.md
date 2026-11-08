@@ -5,9 +5,24 @@ optimization problem and solved several ways, including with QAOA.
 
 Two results, both measured rather than asserted.
 
-**Off-target prediction.** On the refined TrueOT benchmark, trained on
-CHANGE-seq and fine-tuned on cellular GUIDE-seq with all benchmark guides
-excluded: AUPR 0.4642 [0.375, 0.554] with `--crossfit 8`. The lower bound is
+**Off-target prediction.** AUPR 0.5334 [0.4443, 0.6205] on the refined TrueOT
+benchmark, from one read of it with the configuration selected on held-out
+cellular guides: an equal-weight rank average of gradient-boosted trees and a
+three-seed CNN trained on graded read counts. The published reference on the
+same benchmark is 0.535 for the transfer-learning model that defines the state
+of the art, and at most 0.237 for every prior published tool.
+
+A difference of 0.0016 against 0.535 is not a claim to have beaten it. With
+100 positives the paired minimum detectable effect is about 0.052, so these two
+numbers are indistinguishable, and no head-to-head was run: their figure is
+taken from their paper. What the lower bound does establish is a wide margin
+over every prior tool, 0.4443 against 0.237.
+
+On bulge-containing sites the point estimate is 0.2929 against their >=0.213
+and a <=0.045 ceiling for prior tools. That subset has 27 positives, so treat
+the ordering against 0.213 as suggestive.
+
+
 above the <=0.237 ceiling reported for every prior published tool. The
 interval contains the 0.535 held by the transfer-learning model that defines
 the state of the art, so this neither reaches that mark nor is
