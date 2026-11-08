@@ -633,11 +633,35 @@ the 3-seed paired difference is +0.0319 [-0.0057, +0.0685], containing zero.
 One of the three seeds is worse than the trees.
 
 So there is no established difference between the sequence model and the
-trees. Two lessons worth more than the retracted number. `scripts/leakage_audit.py`
+trees.
+
+### How far the leak reached, measured rather than guessed
+
+The commit that introduced this withdrawal said several intervention verdicts
+were now untestable. That was an overstatement and is corrected here.
+
+`cmd_deep` always passed the ten benchmark guides to the biochemical load, so
+for evaluation ON THE BENCHMARK stage one never saw the test guides. Benchmark
+numbers are therefore uncontaminated. The leak reached only evaluations on the
+cellular clean fold, whose 54 held-out guides were not excluded and of which 78
+of 114 cellular guides appear in CHANGE-seq.
+
+Unaffected, and still standing: every intervention verdict measured on the
+benchmark. Joint multi-assay training 0.3084, CrisprNet at full strength
+0.3984, CrisprNet importance-weighted 0.2868, graded reads 0.4924, the additive
+family 0.3342, trees 0.4642, 3-seed CNN 0.5006.
+
+Affected, and limited to three comparisons: CNN versus trees on the clean fold,
+withdrawn and redone above; graded versus binary supervision, where both runs
+carried the same leak so the difference is probably preserved but is
+unverified; and the ensemble against the CNN, whose CNN side was contaminated.
+
+Two lessons worth more than the retracted number. `scripts/leakage_audit.py`
 could never have found this, because it intersects cellular guides against the
-benchmark and never against the pretraining corpus. And a leak of 0.198 sat
-inside the measurement apparatus while thirteen interventions worth 0.02 to
-0.07 were being evaluated against it.
+benchmark and never against the pretraining corpus. And the fix is an ordering
+constraint, not a line of logic: the training corpus cannot be loaded before
+the evaluation split is known, or excluding the held-out guides from it is
+impossible to express.
 
 ## The clean fold: what survives when nothing is selected on it
 
