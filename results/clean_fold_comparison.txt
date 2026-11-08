@@ -13,3 +13,5 @@ paired, family of 3 comparisons on a fold never read before
   CNN vs trees       98.33%  +0.1472 [+0.0963,+0.1979]  100.0%  better, clears zero
   ensemble vs trees  95%     +0.1269 [+0.1006,+0.1535]  100.0%  better, clears zero
   ensemble vs trees  98.33%  +0.1269 [+0.0961,+0.1612]  100.0%  better, clears zero
+  ensemble vs CNN    95%     -0.0203 [-0.0457,+0.0053]   6.3%  contains zero
+  ensemble vs CNN    98.33%  -0.0203 [-0.0508,+0.0102]   6.3%  contains zero

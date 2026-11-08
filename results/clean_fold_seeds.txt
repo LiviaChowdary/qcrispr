@@ -1,0 +1,4 @@
+Traceback (most recent call last):
+  File "<stdin>", line 17, in <module>
+  File "<stdin>", line 12, in join
+AssertionError: join failed results/clean_s1/clean_cnn_rank.npz

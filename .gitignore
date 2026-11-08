@@ -28,9 +28,12 @@ data/*.npz
 # Prediction dumps in subdirectories. `results/*.npz` below matches only
 # direct children, so a validation-split folder would otherwise be committed:
 # derived from the restricted third-party rows and tens of MB.
-results/val/
-results/val_s*/
-results/clean/
+# Prediction dumps at ANY depth under results/. This started as a list of
+# directories (results/val/, results/val_s*/, results/clean/) and that list
+# went stale four times as new run directories appeared, each time putting
+# tens of MB of derived restricted data one `git add -A` away from a public
+# repository. A pattern cannot go stale.
+results/**/*.npz
 
 # Result tables are committed as the research record; prediction dumps are not.
 results/*.npz
