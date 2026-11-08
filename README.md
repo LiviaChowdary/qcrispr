@@ -44,6 +44,20 @@ QAOA with the best constraint encoding manages four and takes eight seconds. A
 0.1 ms greedy beats QAOA on both hit rate and mean gap. That is reported here
 rather than buried, because it is the result.
 
+## How to read this file
+
+Results come first, then the corrections that produced them. Several claims in
+here were made, measured again, and withdrawn or reversed; those sections are
+kept with their history rather than deleted, because the sequence is the most
+useful thing this project produced. Where a section is superseded its heading
+says so.
+
+The short version. One read of the benchmark with a configuration selected on
+held-out guides gives 0.5334, against 0.535 published and 0.237 for prior
+tools. Thirteen interventions were measured; three survive multiplicity
+correction. One ordering bug in this repository's own code had reversed three
+conclusions that had already been committed.
+
 ## What this does that existing tools do not
 
 Every guide design tool scores guides one at a time. CRISPOR, Benchling, IDT,
@@ -241,7 +255,7 @@ quantum advantage at this scale because there is barely room for any
 optimizer. `qcrispr solve` prints this hardness line before the solver table
 and says so explicitly when greedy is already optimal.
 
-## Measured data: a model beats published CFD by 2.3x
+## Measured data: a model beats published CFD by 3.5x
 
 The synthetic genome above is for testing the search. This section uses real
 cleavage measurements.
@@ -774,7 +788,12 @@ constraint, not a line of logic: the training corpus cannot be loaded before
 the evaluation split is known, or excluding the held-out guides from it is
 impossible to express.
 
-## The clean fold: what survives when nothing is selected on it
+## Superseded: the first clean-fold comparison
+
+Everything in this section was measured before the stage-one leak was found.
+Its +0.1472 figure is withdrawn; see the sections above for the corrected
+numbers. It is kept because the reasoning was sound given what was known, and
+because the failure was in the code rather than the analysis.
 
 Every number above is measured on a set that was used for some choice. The
 benchmark has been read many times and configurations were picked by it. The
@@ -812,7 +831,7 @@ Seed-mean difference +0.1329, se 0.0220, t = 6.04 on 2 df, p = 0.0263, with a
 95% interval of [+0.0382, +0.2275] that does include seed variance. Significant
 at 95%, not at the Bonferroni level for three comparisons, which needs
 t > 7.649. Every one of the three seeds beats the trees, the worst by +0.0897,
-which is the more robust statement than any single interval.
+which needs no distributional assumption at all.
 
 So the sequence model does beat the trees, by about 0.13 rather than the 0.147
 a single lucky seed showed. It is the only model comparison here measured on
@@ -865,10 +884,10 @@ between the cellular folds and the benchmark. The defensible recommendation is
 the sequence model alone, with the ensemble reported as measured rather than
 recommended.
 
-## Eight configurations, one hundred positives
+## Thirteen configurations, one hundred positives
 
 Every result above was measured against the same refined TrueOT benchmark,
-which has 100 active sites. Over this project's history eight configurations
+which has 100 active sites. Over this project's history thirteen configurations
 were run against it: pooled cellular assays, all cellular negatives,
 cross-fitting at two, four and eight folds, log loss, log loss with
 cross-fitting, and two leaked variants. The best was then written into the
