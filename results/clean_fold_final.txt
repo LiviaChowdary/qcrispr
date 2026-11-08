@@ -1,0 +1,20 @@
+CLEAN FOLD, split seed 0 fixed, 376 positives, 641,281 rows
+fold assignment identical across all runs; only model init varies
+
+trees                  0.5077
+CNN model seed 0       0.6548
+CNN model seed 1       0.6695
+CNN model seed 2       0.5974
+CNN mean               0.6406   sd 0.0381   se(mean) 0.0220
+CNN mean - trees       +0.1329   (se 0.0220)
+t-like ratio           6.04  -> not significant at n=3
+
+CNN 3-seed rank average 0.6683 [0.6256,0.7159]
+  3-seed CNN vs trees 95%     +0.1606 [+0.1189,+0.1983]  100.0%  better, clears zero
+  3-seed CNN vs trees 98.33%  +0.1606 [+0.1088,+0.2128]  100.0%  better, clears zero
+
+CAUTION: the bootstrap interval resamples ROWS only. Training-seed
+variance is sd 0.0381 on this fold and is NOT in that interval, so a
+row-bootstrap interval around a single-seed number understates the
+true uncertainty by a wide margin. That is how +0.1472 was reported as
+established when the seed mean difference is only +0.1329.

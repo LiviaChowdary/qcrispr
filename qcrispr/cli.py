@@ -683,7 +683,8 @@ def cmd_select(args) -> None:
     # configuration, fold 1 is touched by nothing, the remainder trains.
     # Without this the trees would train on fold 1, and a comparison there
     # would hand them a fold they had already seen.
-    folds = guide_folds(n_guides, args.splits, seed=args.seed)
+    # Split seed is separate from the model seed; see cmd_deep for why.
+    folds = guide_folds(n_guides, args.splits, seed=args.split_seed)
     held, clean = folds[0], folds[1]
     val_mask = np.isin(ft_guide_ids, held)
     clean_mask = np.isin(ft_guide_ids, clean)
@@ -836,13 +837,19 @@ def cmd_deep(args) -> None:
     """
     from .data import guides_in_csv
     from .deep import (
+        N_CHANNELS,
         batch_positive_probability,
         build_model,
         load_pairs,
+        domain_weights,
+        load_crisprnet,
         load_pairs_cached,
         pick_device,
         predict,
+        predict_joint,
         train,
+        train_graded,
+        train_joint,
         train_ranking,
     )
     from .evaluate import average_precision, bootstrap_average_precision, guide_folds
@@ -853,22 +860,7 @@ def cmd_deep(args) -> None:
     excluded = guides_in_csv(args.test)
     print(f"excluding {len(excluded)} benchmark guides from both training sources")
 
-    print(f"\nloading biochemical pairs (keeping {args.negative_rate:.0%} of negatives)")
     cache_dir = Path(args.cache_dir) if args.cache_dir else None
-    bio_g, bio_t, bio_y, _, bio_guides, bio_skipped = load_pairs_cached(
-        cache_dir / "pairs_biochemical.npz" if cache_dir else None,
-        [args.train],
-        "reads",
-        threshold=args.threshold,
-        negative_rate=args.negative_rate,
-        seed=args.seed,
-        exclude_guides=excluded,
-        dedupe=False,
-    )
-    print(
-        f"  {bio_g.shape[0]:,} rows, {int(bio_y.sum()):,} active, "
-        f"{len(bio_guides)} guides, {bio_skipped:,} skipped"
-    )
 
     print("loading cellular pairs")
     cell_stats: dict = {}
@@ -894,7 +886,12 @@ def cmd_deep(args) -> None:
     # estimate is the same selection error as reading the benchmark nine
     # times. Fold 0 stops training, fold 1 is never used for any decision
     # and is the only honest number, and the rest trains.
-    folds = guide_folds(len(cell_guides), args.splits, seed=args.seed)
+    # The fold assignment must NOT depend on the training seed. Sharing one
+    # knob means varying the seed also moves the held-out guides, so three
+    # "seeds" are three different folds and their spread mixes fold difficulty
+    # with initialisation variance. That confound produced a retraction here
+    # that was itself wrong.
+    folds = guide_folds(len(cell_guides), args.splits, seed=args.split_seed)
     stop_guides, clean_guides = folds[0], folds[1]
     val = np.isin(cell_ids, stop_guides)
     clean = np.isin(cell_ids, clean_guides)
@@ -911,6 +908,133 @@ def cmd_deep(args) -> None:
         raise SystemExit("a split has no active sites; raise --splits")
     validation = (cell_g[val], cell_t[val], cell_y[val])
 
+    # Stage one is loaded ONLY NOW, after the folds are known, so the held-out
+    # guides can be excluded from it. Loading it earlier made that structurally
+    # impossible, and the consequence was not hypothetical: the CNN's stage one
+    # trained on CHANGE-seq rows for the very guides it was then evaluated on,
+    # while cmd_select excluded them, so a CNN-versus-trees comparison measured
+    # the asymmetry as well as the models. Benchmark guides alone are not
+    # enough; 78 of the 114 cellular guides also appear in CHANGE-seq.
+    held_names = {cell_guides[i] for i in stop_guides} | {
+        cell_guides[i] for i in clean_guides
+    }
+    stage_one_excluded = set(excluded) | held_names
+    print(
+        f"\nloading biochemical pairs ({args.negative_rate:.0%} of negatives), "
+        f"excluding {len(stage_one_excluded)} guides: {len(excluded)} benchmark "
+        f"plus {len(held_names)} held-out cellular"
+    )
+    bio_g, bio_t, bio_y, _, bio_guides, bio_skipped = load_pairs_cached(
+        cache_dir / "pairs_biochemical.npz" if cache_dir else None,
+        [args.train],
+        "reads",
+        threshold=args.threshold,
+        negative_rate=args.negative_rate,
+        seed=args.seed,
+        exclude_guides=stage_one_excluded,
+        dedupe=False,
+    )
+    leaked = set(bio_guides) & held_names
+    assert not leaked, f"held-out guides leaked into stage one: {leaked}"
+    print(
+        f"  {bio_g.shape[0]:,} rows, {int(bio_y.sum()):,} active, "
+        f"{len(bio_guides)} guides, {bio_skipped:,} skipped"
+    )
+
+    if args.joint:
+        # Joint training instead of sequential transfer. The cellular stage has
+        # 1,633 positives, which sets both the accuracy ceiling and the seed
+        # variance; the biochemical assay has 67,805 and sequential transfer
+        # discards them after stage one. Batches stay within one assay because
+        # the pairwise loss would otherwise rank a biochemical positive against
+        # a cellular negative, which compares two different definitions of
+        # active.
+        print("\njoint training across both assays, ranking pairs within assay")
+        model = build_model(
+            channels=N_CHANNELS + 1, width=args.width, dropout=args.dropout
+        )
+        model, val_score = train_joint(
+            model,
+            [
+                ("biochemical", bio_g, bio_t, bio_y, 0.0),
+                ("cellular", cell_g[fit], cell_t[fit], cell_y[fit], 1.0),
+            ],
+            device,
+            steps=args.steps,
+            n_pos=args.batch_positives,
+            n_neg=args.batch_size - args.batch_positives,
+            hard_negatives=args.hard_negatives,
+            learning_rate=args.learning_rate,
+            seed=args.seed,
+            validation=(cell_g[val], cell_t[val], cell_y[val], 1.0),
+            eval_every=args.eval_every,
+        )
+        print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
+
+        def _score(g, t):
+            return predict_joint(model, g, t, 1.0, device)
+
+        clean_scores = _score(cell_g[clean], cell_t[clean])
+        from .evaluate import average_precision as _ap
+
+        print(
+            f"  clean-fold AUPR {_ap(cell_y[clean], clean_scores):.4f} "
+            f"(no decision taken on this fold)"
+        )
+        if args.save_predictions:
+            out_dir = Path(args.save_predictions)
+            out_dir.mkdir(parents=True, exist_ok=True)
+            for tag, mask, scores in (
+                ("stop", val, _score(cell_g[val], cell_t[val])),
+                ("clean", clean, clean_scores),
+            ):
+                bulge_mask = (cell_g[mask] == 4).any(axis=1) | (
+                    cell_t[mask] == 4
+                ).any(axis=1)
+                np.savez_compressed(
+                    out_dir / f"{tag}_cnn_joint.npz",
+                    labels=cell_y[mask],
+                    predictions=scores,
+                    bulges=bulge_mask.astype(np.int16),
+                    guide_ids=cell_ids[mask],
+                    row_keys=cell_stats["row_keys"][mask],
+                )
+            print(f"  wrote stop-fold and clean-fold predictions to {out_dir}")
+
+        print("\nreading the benchmark, once")
+        test_stats: dict = {}
+        test_g, test_t, test_y, _, _, test_skipped = load_pairs(
+            [args.test], "label", threshold=None, dedupe=False, stats=test_stats
+        )
+        scores = _score(test_g, test_t)
+        bulges = (test_g == 4).any(axis=1) | (test_t == 4).any(axis=1)
+        out = Path(args.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        np.savez_compressed(
+            out.with_suffix(".predictions.npz"),
+            labels=test_y, predictions=scores,
+            cfd=np.zeros_like(scores), bulges=bulges.astype(np.int16),
+            row_keys=test_stats["row_keys"],
+        )
+        from .evaluate import bootstrap_average_precision as _boot
+
+        print()
+        print(f"{'subset':>14}  {'n':>8}  {'active':>7}  {'model AUPR':>24}")
+        with open(out, "w") as handle:
+            handle.write("subset\tn\tn_active\tmodel_aupr\tlow\thigh\n")
+            for name, mask in (("all", np.ones(test_y.size, bool)),
+                               ("bulge only", bulges), ("mismatch only", ~bulges)):
+                if test_y[mask].sum() == 0:
+                    continue
+                a, lo, hi = _boot(test_y[mask], scores[mask],
+                                  n_boot=args.bootstrap, seed=args.seed)
+                print(f"{name:>14}  {int(mask.sum()):>8,}  "
+                      f"{int(test_y[mask].sum()):>7}  {a:7.4f} [{lo:.4f},{hi:.4f}]")
+                handle.write(f"{name}\t{int(mask.sum())}\t{int(test_y[mask].sum())}"
+                             f"\t{a:.6f}\t{lo:.6f}\t{hi:.6f}\n")
+        print(f"\nwrote {out}")
+        return
+
     print("\nstage one, biochemical")
     model = build_model(width=args.width, dropout=args.dropout)
     model, _ = train(
@@ -926,6 +1050,36 @@ def cmd_deep(args) -> None:
         validation=validation,
     )
 
+    # Optional third source for stage two. CrisprNet carries 13,987 positives
+    # against the 1,633 the cellular fit fold gives, and none of the ten
+    # benchmark guides appear in it. But 34 of its guides DO appear in the
+    # cellular assays, so the held-out stop and clean folds must be excluded
+    # from it as well: otherwise a guide reserved for evaluation re-enters
+    # training through the side door and the clean fold stops being clean.
+    extra_g = extra_t = extra_y = extra_ids = None
+    fit_mask_for_weights = fit
+    if args.crisprnet:
+        held_names = {cell_guides[i] for i in stop_guides} | {
+            cell_guides[i] for i in clean_guides
+        }
+        print(
+            f"\nloading CrisprNet, excluding {len(excluded)} benchmark guides "
+            f"and {len(held_names)} held-out cellular guides"
+        )
+        extra_g, extra_t, extra_y, extra_ids, extra_names, _ = load_crisprnet(
+            args.crisprnet,
+            negative_rate=args.finetune_negative_rate,
+            seed=args.seed,
+            exclude_guides=set(excluded) | held_names,
+        )
+        leaked = set(extra_names) & held_names
+        assert not leaked, f"held-out guides leaked into CrisprNet: {leaked}"
+        print(
+            f"  stage two positives: {int(cell_y[fit].sum()):,} cellular "
+            f"+ {int(extra_y.sum()):,} CrisprNet "
+            f"= {int(cell_y[fit].sum()) + int(extra_y.sum()):,}"
+        )
+
     # Stage one keeps BCE because its imbalance is 1:21, so a batch of 1024
     # contains a positive essentially always. Stage two is 1:2278, where the
     # same batch contains one only 36% of the time, so two thirds of its
@@ -937,12 +1091,17 @@ def cmd_deep(args) -> None:
         f"\nstage two, cellular. A uniform batch of {args.batch_size} would "
         f"contain a positive {fit_rate:.1%} of the time."
     )
-    if args.loss == "rank":
-        model, val_score = train_ranking(
+    if args.loss == "graded":
+        # Graded read counts instead of thresholded labels. The only remaining
+        # direction the common-support result does not rule out, because it
+        # extracts more from on-distribution data rather than importing
+        # off-distribution data.
+        model, val_score = train_graded(
             model,
             cell_g[fit],
             cell_t[fit],
             cell_y[fit],
+            cell_stats["values"][fit],
             device,
             steps=args.steps,
             n_pos=args.batch_positives,
@@ -952,6 +1111,55 @@ def cmd_deep(args) -> None:
             seed=args.seed,
             validation=validation,
             eval_every=args.eval_every,
+        )
+    elif args.loss == "rank":
+        fit_g, fit_t, fit_y = cell_g[fit], cell_t[fit], cell_y[fit]
+        sample_weights = None
+        if extra_g is not None:
+            n_target = fit_g.shape[0]
+            fit_g = np.concatenate([fit_g, extra_g])
+            fit_t = np.concatenate([fit_t, extra_t])
+            fit_y = np.concatenate([fit_y, extra_y])
+            print(f"  stage two trains on {fit_g.shape[0]:,} pooled rows")
+            if args.domain_weight:
+                # Reweight rather than discard. Adding these at full strength
+                # measured -0.20 on the benchmark; under covariate shift the
+                # correct weight is the density ratio, which a domain
+                # discriminator estimates.
+                print("\nestimating importance weights by domain discriminator")
+                per_guide = domain_weights(
+                    cell_g[fit_mask_for_weights],
+                    cell_t[fit_mask_for_weights],
+                    extra_g,
+                    extra_t,
+                    extra_ids,
+                    device,
+                    steps=args.domain_steps,
+                    seed=args.seed,
+                )
+                sample_weights = np.concatenate(
+                    [np.ones(n_target), per_guide[extra_ids]]
+                )
+                print(
+                    f"  target rows weight 1.0; source rows "
+                    f"{sample_weights[n_target:].min():.3f} to "
+                    f"{sample_weights[n_target:].max():.3f}"
+                )
+        model, val_score = train_ranking(
+            model,
+            fit_g,
+            fit_t,
+            fit_y,
+            device,
+            steps=args.steps,
+            n_pos=args.batch_positives,
+            n_neg=args.batch_size - args.batch_positives,
+            hard_negatives=args.hard_negatives,
+            learning_rate=args.learning_rate * args.finetune_lr_scale,
+            seed=args.seed,
+            validation=validation,
+            eval_every=args.eval_every,
+            weights=sample_weights,
         )
     else:
         model, val_score = train(
@@ -1085,7 +1293,7 @@ def cmd_pssm(args) -> None:
     )
     print(f"  {cell_g.shape[0]:,} rows, {int(cell_y.sum()):,} active, {len(cell_guides)} guides")
 
-    held = guide_folds(len(cell_guides), args.splits, seed=args.seed)[0]
+    held = guide_folds(len(cell_guides), args.splits, seed=args.split_seed)[0]
     val = np.isin(cell_ids, held)
     fit_mask = ~val
     print(
@@ -1710,6 +1918,16 @@ def build_parser() -> argparse.ArgumentParser:
     ps.add_argument("--max-iter", dest="max_iter", type=int, default=30)
     ps.add_argument("--C", type=float, default=1.0)
     ps.add_argument("--splits", type=int, default=4)
+    ps.add_argument(
+        "--split-seed",
+        dest="split_seed",
+        type=int,
+        default=0,
+        help=(
+            "seed for the guide fold assignment, separate from --seed so the "
+            "held-out folds stay fixed while the model initialisation varies"
+        ),
+    )
     ps.add_argument("--cache-dir", dest="cache_dir", default=str(ROOT / "data" / "cache"))
     ps.add_argument("--save-predictions", dest="save_predictions", default=None, metavar="DIR")
     ps.add_argument("--bootstrap", type=int, default=500)
@@ -1753,7 +1971,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dp.add_argument(
         "--loss",
-        choices=("rank", "bce"),
+        choices=("rank", "bce", "graded"),
         default="rank",
         help=(
             "stage-two objective. 'rank' is a pairwise logistic surrogate on "
@@ -1777,9 +1995,49 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     dp.add_argument("--eval-every", dest="eval_every", type=int, default=100)
+    dp.add_argument(
+        "--domain-weight",
+        dest="domain_weight",
+        action="store_true",
+        help=(
+            "weight added source rows by a domain discriminator's density "
+            "ratio instead of adding them at full strength, which measured "
+            "-0.20 on the benchmark"
+        ),
+    )
+    dp.add_argument("--domain-steps", dest="domain_steps", type=int, default=200)
+    dp.add_argument(
+        "--crisprnet",
+        default=None,
+        metavar="CSV",
+        help=(
+            "add the CRISPR-Net aggregate to stage two. 13,987 positives "
+            "against the cellular fit fold's 1,633, with no benchmark guide "
+            "present; held-out cellular guides are excluded from it too"
+        ),
+    )
+    dp.add_argument(
+        "--joint",
+        action="store_true",
+        help=(
+            "train on both assays at once with an assay-indicator channel, "
+            "instead of sequential transfer, so all 69,438 positives stay in "
+            "play rather than the cellular stage's 1,633"
+        ),
+    )
     dp.add_argument("--width", type=int, default=128)
     dp.add_argument("--dropout", type=float, default=0.2)
     dp.add_argument("--splits", type=int, default=4)
+    dp.add_argument(
+        "--split-seed",
+        dest="split_seed",
+        type=int,
+        default=0,
+        help=(
+            "seed for the guide fold assignment, separate from --seed so the "
+            "held-out folds stay fixed while the model initialisation varies"
+        ),
+    )
     dp.add_argument(
         "--cache-dir",
         dest="cache_dir",
@@ -1834,6 +2092,16 @@ def build_parser() -> argparse.ArgumentParser:
     sel.add_argument("--negative-rate", dest="negative_rate", type=float, default=0.3)
     sel.add_argument("--max-iter", dest="max_iter", type=int, default=300)
     sel.add_argument("--splits", type=int, default=4, help="guide folds; one is held out")
+    sel.add_argument(
+        "--split-seed",
+        dest="split_seed",
+        type=int,
+        default=0,
+        help=(
+            "seed for the guide fold assignment, separate from --seed so the "
+            "held-out folds stay fixed while the model initialisation varies"
+        ),
+    )
     sel.add_argument(
         "--crossfit-values",
         dest="crossfit_values",

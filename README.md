@@ -602,6 +602,43 @@ of them active, so no positive was lost. Predictions are saved to
 `results/trueot_predictions.npz` so the metric can be re-analysed without
 retraining.
 
+## Withdrawn: the sequence model is not established as better
+
+The section below reported the CNN beating the trees by +0.1329 on a fold where
+nothing was selected. That number was wrong, and the cause was a leak in this
+repository's own code.
+
+`cmd_deep` loaded the biochemical pretraining corpus BEFORE computing the guide
+split, so excluding held-out guides from stage one was structurally impossible;
+it excluded only the ten benchmark guides. `cmd_select` loads cellular data
+first, splits, then loads biochemical, so the trees were protected and the CNN
+was not. Since 78 of the 114 cellular guides also appear in CHANGE-seq, the
+CNN's stage one trained on the very guides it was then scored on.
+
+Corrected, with stage one excluding 64 guides (10 benchmark plus 54 held out):
+
+| | clean fold, matched, 376 positives |
+|---|---|
+| trees | 0.5077 |
+| CNN seed 0 | 0.4525 |
+| CNN seed 1 | 0.5250 |
+| CNN seed 2 | 0.5823 |
+| CNN mean | 0.5199, sd 0.0651 |
+| CNN with the leak, seed 0 | 0.6548 |
+
+The leak was worth +0.2023 on seed 0, larger than every intervention measured
+in this project and larger than the gap to the published state of the art.
+Corrected, the seed-mean difference is +0.0123, t = 0.33 on 2 df, p = 0.77, and
+the 3-seed paired difference is +0.0319 [-0.0057, +0.0685], containing zero.
+One of the three seeds is worse than the trees.
+
+So there is no established difference between the sequence model and the
+trees. Two lessons worth more than the retracted number. `scripts/leakage_audit.py`
+could never have found this, because it intersects cellular guides against the
+benchmark and never against the pretraining corpus. And a leak of 0.198 sat
+inside the measurement apparatus while thirteen interventions worth 0.02 to
+0.07 were being evaluated against it.
+
 ## The clean fold: what survives when nothing is selected on it
 
 Every number above is measured on a set that was used for some choice. The
@@ -619,17 +656,56 @@ threshold taken on it. 376 positives.
 
 | comparison | difference, 98.33% | replicates favouring |
 |---|---|---|
-| CNN vs trees | **+0.1472 [+0.0955, +0.1985]** | 100.0% |
+| CNN vs trees | +0.1472 [+0.0955, +0.1985] | 100.0% |
 | ensemble vs CNN | -0.0203 [-0.0514, +0.0108] | 6.5% |
 | discriminant-weighted vs CNN | -0.0148 [-0.0447, +0.0145] | 11.2% |
 
-The sequence model beats the trees by 0.147 and the intervals do not overlap.
-That is the one model comparison in this repository measured on data that
-decided nothing, and it is the result to trust over the benchmark's near-tie.
+Those intervals resample rows and nothing else. They omit training-seed
+variance entirely, so around a single-seed score they understate the real
+uncertainty. Three model seeds on the identical fold, with the split seed held
+fixed so only initialisation varies:
+
+| | clean-fold AUPR |
+|---|---|
+| trees (deterministic) | 0.5077 |
+| CNN, model seed 0 | 0.6548 |
+| CNN, model seed 1 | 0.6695 |
+| CNN, model seed 2 | 0.5974 |
+| CNN mean | 0.6406, sd 0.0381 |
+
+Seed-mean difference +0.1329, se 0.0220, t = 6.04 on 2 df, p = 0.0263, with a
+95% interval of [+0.0382, +0.2275] that does include seed variance. Significant
+at 95%, not at the Bonferroni level for three comparisons, which needs
+t > 7.649. Every one of the three seeds beats the trees, the worst by +0.0897,
+which is the more robust statement than any single interval.
+
+So the sequence model does beat the trees, by about 0.13 rather than the 0.147
+a single lucky seed showed. It is the only model comparison here measured on
+data that decided nothing.
 
 Ensembling does not help here, and weighting by relative discriminant does not
 rescue it. Neither loss clears zero, so neither is established, but both point
 the same way.
+
+### Two retractions that were themselves wrong
+
+Worth recording because the failure mode is subtle and cost several hours.
+
+Reading AUPR out of a training log and comparing it against a number computed
+on matched rows is not a comparison. The `deep` command logs AUPR over its own
+clean fold, 2,416,653 rows; the trees see the 641,281 of those that
+`parse_alignment` accepts. Fewer negatives, higher AP. Seed 1 reads 0.5340 in
+the log and 0.6695 on matched rows.
+
+That happened twice. First the three "seeds" turned out to be three different
+folds, because one `--seed` controlled both the split and the model
+initialisation; `--split-seed` is now separate. Then the fixed-fold numbers
+were read from logs again and appeared to show seed variance of 0.0977, when
+on matched rows it is 0.0381.
+
+The row-key join exists to prevent exactly this and was bypassed both times by
+grepping a log instead. The join is cheap and asserts on mismatch. A log line
+is convenient and silently measures something else.
 
 ### Why the benchmark and the clean fold disagree about ensembling
 

@@ -110,6 +110,7 @@ def load_pairs(
     position: dict[tuple, int] = {}
     dropped: set[tuple] = set()
     keys: list[np.uint64] = []
+    values: list[float] = []
     skipped = 0
 
     for path in paths:
@@ -168,10 +169,16 @@ def load_pairs(
                 labels.append(label)
                 guide_ids.append(guide_index[guide])
                 keys.append(row_key(row))
+                # The raw readout, not just its thresholded form. A site with
+                # 2,000 reads and one with 1 read are both label 1, yet they
+                # are very different evidence of cleavage. Graded supervision
+                # needs the magnitude back.
+                values.append(value)
 
     if stats is not None:
         stats["row_keys"] = np.asarray(keys, dtype=np.uint64)
         stats["guides"] = len(guide_index)
+        stats["values"] = np.asarray(values, dtype=np.float64)
 
     return (
         np.stack(guides) if guides else np.zeros((0, WINDOW), np.uint8),
@@ -375,7 +382,9 @@ def batch_positive_probability(n_rows: int, n_positives: int, batch_size: int) -
     return float(1.0 - (1.0 - rate) ** batch_size)
 
 
-def stratified_batches(labels: np.ndarray, n_pos: int, n_neg: int, rng, steps: int):
+def stratified_batches(
+    labels: np.ndarray, n_pos: int, n_neg: int, rng, steps: int, weights=None
+):
     """Yield index arrays holding exactly n_pos positives and n_neg negatives.
 
     Uniform sampling at this imbalance wastes most steps. Fixing the per-batch
@@ -387,10 +396,21 @@ def stratified_batches(labels: np.ndarray, n_pos: int, n_neg: int, rng, steps: i
     """
     pos_index = np.flatnonzero(labels == 1)
     neg_index = np.flatnonzero(labels == 0)
+    # Importance weights, when given, bias WHICH positives are drawn. They are
+    # applied to positives only: the density ratio estimated by the domain
+    # discriminator is about which rows resemble the target distribution, and
+    # at 1:2278 the negatives are so plentiful that reweighting them changes
+    # the gradient far less than it changes the variance.
+    pos_p = None
+    if weights is not None:
+        w = np.asarray(weights, dtype=np.float64)[pos_index]
+        total = w.sum()
+        if total > 0:
+            pos_p = w / total
     for _ in range(steps):
         yield np.concatenate(
             [
-                rng.choice(pos_index, size=n_pos, replace=True),
+                rng.choice(pos_index, size=n_pos, replace=True, p=pos_p),
                 rng.choice(neg_index, size=n_neg, replace=False),
             ]
         )
@@ -439,6 +459,7 @@ def train_ranking(
     seed: int = 0,
     validation: tuple | None = None,
     eval_every: int = 100,
+    weights=None,
     log=print,
 ):
     """Train on a ranking surrogate with stratified batches.
@@ -470,8 +491,10 @@ def train_ranking(
     best_score = -np.inf
     best_state = {k: v.detach().clone() for k, v in model.state_dict().items()}
     running = 0.0
+    if weights is not None:
+        log("  sampling positives by importance weight, not uniformly")
     for step, index in enumerate(
-        stratified_batches(labels, n_pos, n_neg, rng, steps), 1
+        stratified_batches(labels, n_pos, n_neg, rng, steps, weights=weights), 1
     ):
         model.train()
         x = torch.from_numpy(to_channels(guides[index], targets[index])).to(device)
@@ -525,10 +548,12 @@ def cache_signature(
     import hashlib
 
     parts = [
-        # Bump when the stored payload changes shape. Caches written before
-        # row keys existed contain no keys, and serving one would hand the
-        # caller silently empty identities rather than an error.
-        "v2",
+        # Bump when the stored payload changes shape. This has now been needed
+        # three times, each because a new stats field was added while the cache
+        # enumerated fields by name and silently dropped it. The payload below
+        # is now written generically from the stats dict, so a new field
+        # travels with the cache; this tag still guards against older files.
+        "v3",
         label_column,
         repr(threshold),
         f"{negative_rate!r}",
@@ -567,8 +592,14 @@ def load_pairs_cached(
         if str(stored["signature"]) == signature:
             log(f"  loaded from cache {cache.name}")
             if stats is not None:
-                stats["row_keys"] = stored["row_keys"]
-                stats["guides"] = int(stored["n_guides"])
+                # Restore every stats field the cache carries, rather than a
+                # hard-coded list that goes stale whenever one is added.
+                for key in stored.files:
+                    if key.startswith("stat_"):
+                        value = stored[key]
+                        stats[key[5:]] = (
+                            value.item() if value.ndim == 0 else value
+                        )
             return (
                 stored["guides"],
                 stored["targets"],
@@ -603,8 +634,513 @@ def load_pairs_cached(
             guide_ids=result[3],
             names=np.array(result[4]),
             skipped=np.array(result[5]),
-            row_keys=own_stats["row_keys"],
-            n_guides=np.array(own_stats["guides"]),
+            **{f"stat_{k}": np.asarray(v) for k, v in own_stats.items()},
         )
         log(f"  wrote cache {cache.name}")
     return result
+
+
+def with_assay_channel(x: np.ndarray, assay: float) -> np.ndarray:
+    """Append a constant channel marking which assay a row came from.
+
+    Joint training needs the model to share a representation across assays
+    while still being able to shift its output per assay, because a
+    biochemical read and a cellular read do not mean the same thing. One
+    constant channel is the cheapest way to let every layer condition on it.
+    """
+    n, _, length = x.shape
+    marker = np.full((n, 1, length), assay, dtype=np.float32)
+    return np.concatenate([x, marker], axis=1)
+
+
+def train_joint(
+    model,
+    assays,
+    device,
+    *,
+    steps: int = 800,
+    n_pos: int = 64,
+    n_neg: int = 960,
+    hard_negatives: int = 128,
+    learning_rate: float = 1e-3,
+    seed: int = 0,
+    validation: tuple | None = None,
+    eval_every: int = 100,
+    log=print,
+):
+    """Train on several assays at once, with ranking pairs kept within assay.
+
+    The motivation is positive scarcity. The cellular stage has 1,633
+    positives, which is what sets both the accuracy ceiling and the seed
+    variance measured at sd 0.038 on a held-out fold. The biochemical assay has
+    67,805. Sequential transfer uses those once and then discards them;
+    training jointly keeps all 69,438 in play.
+
+    Every batch is drawn from ONE assay. That is not an optimisation, it is
+    required: the pairwise loss compares positives against negatives inside the
+    batch, and a biochemical positive ranked against a cellular negative is a
+    comparison between two different definitions of active. Mixing them would
+    have the model learn the assay boundary instead of the biology.
+
+    `assays` is a list of (name, guides, targets, labels, marker) tuples where
+    marker is the constant channel value identifying that assay.
+
+    MEASURED OUTCOME: this loses badly to sequential transfer. Validation AUPR
+    0.2803 against 0.5084, clean fold 0.3570 against 0.6406, benchmark 0.3084
+    against 0.5006. Validation peaks at the first evaluation and collapses to
+    0.0465 while training loss keeps falling.
+
+    The reason is structural rather than a weighting that needs tuning. The
+    sqrt(positives) mix gives the biochemical assay 88% of batches, so the
+    model learns that task and one conditioning channel cannot pull it back.
+    Sequential transfer wins precisely because fine-tuning ENDS on the target
+    distribution: the model's last update is cellular. Joint training keeps
+    dragging it toward the source, and with the target holding 2.4% of the
+    positives any mix either drowns the target or wastes the source.
+
+    Kept as a measured negative result. Do not reach for multi-task training
+    on an assay pair this imbalanced without first fixing the imbalance.
+    """
+    import torch
+
+    from .evaluate import average_precision
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    model = model.to(device)
+    optimiser = torch.optim.Adam(model.parameters(), lr=learning_rate)
+
+    for name, guides, _, labels, marker in assays:
+        positives = int(labels.sum())
+        log(
+            f"  {name}: {guides.shape[0]:,} rows, {positives:,} positives, "
+            f"marker {marker:g}"
+        )
+    total_positives = sum(int(a[3].sum()) for a in assays)
+    log(f"  {total_positives:,} positives in play against 1,633 for the cellular stage alone")
+
+    # Sample assays in proportion to sqrt(positives), so the large biochemical
+    # set dominates the representation without the small cellular set being
+    # visited too rarely to shape the head.
+    weights = np.array([np.sqrt(int(a[3].sum())) for a in assays], dtype=np.float64)
+    weights /= weights.sum()
+    log(f"  batch mix by sqrt(positives): {dict(zip([a[0] for a in assays], weights.round(3)))}")
+
+    best_score, best_state = -np.inf, {
+        k: v.detach().clone() for k, v in model.state_dict().items()
+    }
+    running = 0.0
+    for step in range(1, steps + 1):
+        which = rng.choice(len(assays), p=weights)
+        _, guides, targets, labels, marker = assays[which]
+        pos_index = np.flatnonzero(labels == 1)
+        neg_index = np.flatnonzero(labels == 0)
+        index = np.concatenate(
+            [
+                rng.choice(pos_index, size=n_pos, replace=True),
+                rng.choice(neg_index, size=n_neg, replace=False),
+            ]
+        )
+        batch = with_assay_channel(to_channels(guides[index], targets[index]), marker)
+
+        model.train()
+        optimiser.zero_grad()
+        loss = pairwise_ranking_loss(
+            model(torch.from_numpy(batch).to(device)), n_pos, hard_negatives
+        )
+        loss.backward()
+        optimiser.step()
+        running += float(loss.detach())
+
+        if step % eval_every == 0 or step == steps:
+            message = f"  step {step}/{steps}  loss {running / eval_every:.5f}"
+            running = 0.0
+            if validation is not None:
+                v_guides, v_targets, v_labels, v_marker = validation
+                scores = predict_joint(
+                    model, v_guides, v_targets, v_marker, device
+                )
+                score = average_precision(v_labels, scores)
+                message += f"  val AUPR {score:.4f}"
+                if score > best_score:
+                    best_score = score
+                    best_state = {
+                        k: v.detach().clone() for k, v in model.state_dict().items()
+                    }
+                    message += "  *"
+            log(message)
+
+    if validation is not None:
+        model.load_state_dict(best_state)
+        log(f"  restored best step, val AUPR {best_score:.4f}")
+    return model, best_score
+
+
+def predict_joint(model, guides, targets, marker: float, device, batch_size: int = 8192):
+    import torch
+
+    model.eval()
+    out = np.empty(guides.shape[0], dtype=np.float64)
+    with torch.no_grad():
+        for start in range(0, guides.shape[0], batch_size):
+            stop = start + batch_size
+            x = with_assay_channel(
+                to_channels(guides[start:stop], targets[start:stop]), marker
+            )
+            out[start:stop] = model(torch.from_numpy(x).to(device)).float().cpu().numpy()
+    return out
+
+
+def load_crisprnet(
+    path,
+    negative_rate: float = 1.0,
+    seed: int = 0,
+    exclude_guides: set[str] | None = None,
+    log=print,
+):
+    """Load the CRISPR-Net aggregate, which has a different schema.
+
+    Why it matters: this file carries 13,987 positives across 173 guides,
+    against the 2,467 across 108 that the pooled cellular assays give, and
+    1,053 of its 1,087 guides appear in no other dataset here. None of the ten
+    refined-TrueOT benchmark guides appear in it at all, so every positive is
+    usable without a leakage exclusion. Positive scarcity is the binding
+    constraint on this project and this is the only source found that relieves
+    it.
+
+    The schema is study, sgRNA, Align.sgRNA, Align.off-target, reads, label.
+    Note what is MISSING: no chromosome, position or strand. So the row
+    identity used everywhere else in this package cannot be computed, and two
+    genuinely distinct genomic sites that happen to share a guide, an alignment
+    and a study are indistinguishable here. Deduplication is therefore NOT
+    applied: collapsing on sequence alone was measured earlier in this project
+    to merge 775,499 FullGUIDEseq rows sitting at entirely distinct positions,
+    and without coordinates there is no way to tell that case apart from a true
+    duplicate. Each row is treated as one observation.
+
+    `label` is already binary, so no read threshold is applied.
+
+    MEASURED OUTCOME, and it refutes the reasoning above. Adding this to stage
+    two takes its positives from 1,257 to 12,740 and makes every measurement
+    worse: validation 0.3906 against 0.5084, clean fold 0.2977 against 0.6406,
+    benchmark 0.3984 against 0.5006. The leakage assertion passes, so this is
+    the data hurting rather than contamination.
+
+    The conclusion is that positive COUNT was never the constraint. Positives
+    from the target distribution were. Across ten interventions in this
+    project, everything that added positives from a different distribution
+    failed or did harm roughly in proportion to how much it added -- pooled
+    assays +0.027, every negative +0.030, biochemical jointly -0.33, this
+    -0.20 -- while the one intervention that survived multiplicity correction
+    added no data at all and merely used the target-distribution data
+    correctly (cross-fitting the stage-one feature, +0.075 on mismatch sites).
+
+    Kept as a measured negative result, and as the reason not to go looking
+    for more public assay data: CIRCLE-seq, SITE-seq and DISCOVER-seq are
+    further different distributions, and this file is the cheapest available
+    test of whether that direction pays. It does not.
+    """
+    import csv
+
+    rng = np.random.default_rng(seed)
+    guides: list[np.ndarray] = []
+    targets: list[np.ndarray] = []
+    labels: list[int] = []
+    guide_ids: list[int] = []
+    guide_index: dict[str, int] = {}
+    skipped = 0
+
+    with open(path, newline="") as handle:
+        for row in csv.DictReader(handle):
+            guide = row["sgRNA"]
+            if exclude_guides and guide in exclude_guides:
+                continue
+            label = int(float(row["label"]) > 0)
+            if label == 0 and negative_rate < 1.0 and rng.random() >= negative_rate:
+                continue
+
+            aligned_guide = row["Align.sgRNA"]
+            aligned_target = row["Align.off-target"]
+            if (
+                not aligned_guide
+                or not aligned_target
+                or len(aligned_guide) != len(aligned_target)
+                or len(aligned_guide) > WINDOW
+            ):
+                skipped += 1
+                continue
+
+            g, t = encode_pair(aligned_guide, aligned_target)
+            if guide not in guide_index:
+                guide_index[guide] = len(guide_index)
+            guides.append(g)
+            targets.append(t)
+            labels.append(label)
+            guide_ids.append(guide_index[guide])
+
+    log(
+        f"  {len(guides):,} rows, {sum(labels):,} active, "
+        f"{len(guide_index)} guides, {skipped:,} skipped"
+    )
+    return (
+        np.stack(guides) if guides else np.zeros((0, WINDOW), np.uint8),
+        np.stack(targets) if targets else np.zeros((0, WINDOW), np.uint8),
+        np.asarray(labels, dtype=np.int8),
+        np.asarray(guide_ids, dtype=np.int32),
+        [g for g, _ in sorted(guide_index.items(), key=lambda kv: kv[1])],
+        skipped,
+    )
+
+
+def domain_weights(
+    target_g,
+    target_t,
+    source_g,
+    source_t,
+    source_guide_ids,
+    device,
+    *,
+    steps: int = 200,
+    batch: int = 512,
+    width: int = 64,
+    learning_rate: float = 1e-3,
+    seed: int = 0,
+    clip: float = 10.0,
+    log=print,
+):
+    """Importance weights for source rows under covariate shift.
+
+    The motivation is a measured failure. Adding CrisprNet's 11,483 positives
+    to stage two dropped the benchmark from 0.5006 to 0.3984, and adding the
+    biochemical assay jointly dropped it to 0.3084. Off-distribution positives
+    do harm in proportion to how many are added. The textbook response is not
+    to discard them but to reweight: under covariate shift the correct weight
+    for a source point is the density ratio p_target(x) / p_source(x), and a
+    discriminator trained to separate the two domains estimates exactly that,
+    because for a balanced classifier p(target|x) / p(source|x) equals that
+    ratio up to the prior.
+
+    Weights are aggregated PER GUIDE rather than per row. Off-target activity
+    is strongly guide-specific, so a guide is the natural unit of distribution
+    membership, and per-row weights at this imbalance would be dominated by
+    whichever rows the discriminator happened to overfit.
+
+    Returns one weight per source guide, normalised to mean 1 and clipped. The
+    clip matters: an unclipped density ratio has unbounded variance and a
+    handful of guides would take over the sampling.
+
+    MEASURED OUTCOME, and it is the mechanistic answer this project was
+    missing. The discriminator judged 13 of 1,071 CrisprNet guides target-like;
+    weights came back min 0.964, MEDIAN 0.964, max 8.407, so 98.8% of source
+    guides sit at the floor. The two domains are almost perfectly separable.
+
+    Importance weighting under covariate shift requires common support. Where
+    p_target is near zero and p_source is appreciable, the density ratio is
+    near zero almost everywhere and no reweighting can transfer anything. That
+    is not a tuning problem and no domain-adaptation method fixes it.
+
+    The run also shows the trap. Weighting RAISED early-stop validation from
+    0.3906 to 0.4778 while LOWERING the clean fold from 0.2977 to 0.2404 and
+    the benchmark from 0.3984 to 0.2868, because the weights are fitted using
+    the same target rows early stopping scores. Reporting validation alone
+    would have made this look like a breakthrough.
+
+    Conclusion for anyone continuing: the ceiling on this benchmark is set by
+    how many individually-validated cellular positives exist, roughly 100 in
+    the benchmark and 2,467 across its source assays. Eleven interventions were
+    measured here; the only one that survived multiplicity correction added no
+    data and merely used the target-distribution data correctly.
+    """
+    import torch
+    import torch.nn as nn
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    discriminator = build_model(width=width, dropout=0.1).to(device)
+    optimiser = torch.optim.Adam(discriminator.parameters(), lr=learning_rate)
+    criterion = nn.BCEWithLogitsLoss()
+
+    n_t, n_s = target_g.shape[0], source_g.shape[0]
+    half = batch // 2
+    log(f"  discriminator: {n_t:,} target rows vs {n_s:,} source rows, {steps} steps")
+    for step in range(1, steps + 1):
+        ti = rng.integers(0, n_t, half)
+        si = rng.integers(0, n_s, half)
+        x = np.concatenate(
+            [to_channels(target_g[ti], target_t[ti]),
+             to_channels(source_g[si], source_t[si])]
+        )
+        y = np.concatenate([np.ones(half, np.float32), np.zeros(half, np.float32)])
+        discriminator.train()
+        optimiser.zero_grad()
+        loss = criterion(
+            discriminator(torch.from_numpy(x).to(device)),
+            torch.from_numpy(y).to(device),
+        )
+        loss.backward()
+        optimiser.step()
+        if step % max(1, steps // 4) == 0:
+            log(f"    step {step}/{steps}  loss {float(loss.detach()):.4f}")
+
+    logits = predict(discriminator, source_g, source_t, device)
+    ratio = np.exp(np.clip(logits, -np.log(clip), np.log(clip)))
+
+    n_guides = int(source_guide_ids.max()) + 1
+    sums = np.bincount(source_guide_ids, weights=ratio, minlength=n_guides)
+    counts = np.bincount(source_guide_ids, minlength=n_guides).astype(np.float64)
+    per_guide = np.divide(sums, np.maximum(counts, 1.0))
+    per_guide = np.clip(per_guide, 1.0 / clip, clip)
+    per_guide /= per_guide.mean()
+    log(
+        f"  per-guide weights: min {per_guide.min():.3f} "
+        f"median {np.median(per_guide):.3f} max {per_guide.max():.3f}"
+    )
+    log(f"  {int((per_guide > 1.0).sum())} of {n_guides} source guides look target-like")
+    return per_guide
+
+
+def graded_ranking_loss(scores, gains, hard_negatives: int = 0):
+    """Pairwise logistic loss weighted by the gap in graded relevance.
+
+    The binary loss asks only that positives outrank negatives. It cannot see
+    that a site with 2,000 reads is stronger evidence than one with 1 read,
+    though the measured data says so, and it discards every positive-positive
+    ordering. With 1,257 cellular positives that is roughly 790,000 ordered
+    pairs of information thrown away.
+
+    This weights each pair by the difference in gain, gain = log1p(reads), so
+    the penalty for inverting a pair scales with how wrong the inversion is.
+    That is the LambdaRank idea: a graded target with a pairwise surrogate.
+
+    Crucially this adds supervision from data already ON the target
+    distribution, rather than importing off-support data. Eleven interventions
+    in this project added data from other distributions and all failed; the
+    domain discriminator later showed why, finding almost no common support.
+    Graded supervision is the remaining direction that result does not rule
+    out.
+    """
+    import torch
+    import torch.nn.functional as functional
+
+    order = torch.argsort(gains, descending=True)
+    scores, gains = scores[order], gains[order]
+    gap = gains[:, None] - gains[None, :]
+    upper = gap > 0  # i genuinely outranks j
+    if not bool(upper.any()):
+        return scores.sum() * 0.0
+
+    margin = scores[None, :] - scores[:, None]  # s_j - s_i
+    losses = functional.softplus(margin) * gap
+    if hard_negatives:
+        flat = losses[upper]
+        k = min(hard_negatives, flat.numel())
+        return torch.topk(flat, k).values.mean()
+    return losses[upper].sum() / gap[upper].sum()
+
+
+def train_graded(
+    model,
+    guides,
+    targets,
+    labels,
+    reads,
+    device,
+    *,
+    steps: int = 1200,
+    n_pos: int = 64,
+    n_neg: int = 960,
+    hard_negatives: int = 0,
+    learning_rate: float = 1e-3,
+    seed: int = 0,
+    validation: tuple | None = None,
+    eval_every: int = 100,
+    log=print,
+):
+    """Train on graded read counts rather than thresholded labels.
+
+    Same stratified batching as `train_ranking`, so every step still carries
+    positive signal at 1:2278 imbalance. The difference is the target: gains
+    are log1p(reads) for measured sites and 0 for undetected ones, so the loss
+    sees the ordering WITHIN the positives as well as positives against
+    negatives.
+
+    This is the one lever the common-support result does not rule out. Eleven
+    earlier interventions added data from other distributions and all failed,
+    and the domain discriminator found almost no overlap to transfer across.
+    Read counts are already in the target-distribution data and currently
+    thrown away by `label = reads > 0`.
+
+    MEASURED OUTCOME: clearly worse, and the mechanism is exact. On the matched
+    clean fold, 376 positives, same seed: 0.4714 against 0.6548 for binary
+    ranking, a paired -0.1834 [-0.2179, -0.1483] with 0% of replicates
+    favouring it. That is 2.3x the measured seed sd of 0.0381, so not luck.
+
+    Why: AP counts every positive equally, each contributing 1/P regardless of
+    read count. Graded gains weight a 2,000-read site log1p(2000)/log1p(1) =
+    11.4x more than a 1-read site, so the model optimises the ordering of
+    strong sites and neglects weak positives, while AP needs all 376 ranked
+    high. The supervision is richer AND mis-weighted relative to the metric,
+    and the mis-weighting costs more than the richness gains.
+
+    So thresholding reads to a binary label is not lossy for this metric, it is
+    correct for it. That is counterintuitive and is the reason to record it.
+    A graded target would be right for a metric that rewards magnitude, such as
+    Spearman against reads, which this repository reports separately for bulge
+    sites.
+    """
+    import torch
+
+    from .evaluate import average_precision
+
+    torch.manual_seed(seed)
+    rng = np.random.default_rng(seed)
+    gains_all = np.log1p(np.maximum(reads, 0.0))
+    positives = int((labels == 1).sum())
+    distinct = int(np.unique(gains_all[labels == 1]).size)
+    log(
+        f"  {positives:,} positives with {distinct:,} distinct read levels; "
+        f"gain range {gains_all[labels == 1].min():.2f} to "
+        f"{gains_all[labels == 1].max():.2f}"
+    )
+    pairs = positives * (positives - 1) // 2
+    log(f"  graded supervision adds up to {pairs:,} positive-positive orderings")
+
+    model = model.to(device)
+    optimiser = torch.optim.Adam(model.parameters(), lr=learning_rate)
+    best_score, best_state = -np.inf, {
+        k: v.detach().clone() for k, v in model.state_dict().items()
+    }
+    running = 0.0
+    for step, index in enumerate(
+        stratified_batches(labels, n_pos, n_neg, rng, steps), 1
+    ):
+        model.train()
+        x = torch.from_numpy(to_channels(guides[index], targets[index])).to(device)
+        g = torch.from_numpy(gains_all[index].astype(np.float32)).to(device)
+        optimiser.zero_grad()
+        loss = graded_ranking_loss(model(x), g, hard_negatives)
+        loss.backward()
+        optimiser.step()
+        running += float(loss.detach())
+
+        if step % eval_every == 0 or step == steps:
+            message = f"  step {step}/{steps}  loss {running / eval_every:.5f}"
+            running = 0.0
+            if validation is not None:
+                v_guides, v_targets, v_labels = validation
+                score = average_precision(
+                    v_labels, predict(model, v_guides, v_targets, device)
+                )
+                message += f"  val AUPR {score:.4f}"
+                if score > best_score:
+                    best_score = score
+                    best_state = {
+                        k: v.detach().clone() for k, v in model.state_dict().items()
+                    }
+                    message += "  *"
+            log(message)
+
+    if validation is not None:
+        model.load_state_dict(best_state)
+        log(f"  restored best step, val AUPR {best_score:.4f}")
+    return model, best_score

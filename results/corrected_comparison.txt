@@ -1,0 +1,19 @@
+CLEAN FOLD matched: 641,281 rows, 376 positives
+stage one now excludes these guides; trees always did
+
+  trees                     0.5077
+  CNN corrected seed 0      0.4525
+  CNN corrected seed 1      0.5250
+  CNN corrected seed 2      0.5823
+  CNN corrected mean        0.5199  sd 0.0651  se 0.0376
+  CNN WITH the leak (s0)    0.6548   <- inflated by the stage-one leak
+
+  leak magnitude on seed 0: +0.2023
+  CNN corrected 3-seed avg  0.5396 [0.4942,0.5867]
+
+paired, corrected 3-seed CNN against trees
+  95%     +0.0319 [-0.0057,+0.0685]  95.0%  contains zero
+  98.33%  +0.0319 [-0.0134,+0.0781]  95.0%  contains zero
+
+seed-level test (trees deterministic): diff +0.0123, t 0.33 on 2 df, p 0.7747
+every corrected seed beats trees? False

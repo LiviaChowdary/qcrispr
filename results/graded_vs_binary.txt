@@ -1,0 +1,15 @@
+CLEAN FOLD matched: 641,281 rows, 376 positives, seed 0 both
+
+  trees             0.5077 [0.4592,0.5563]  bulge 0.2199  mismatch 0.5606
+  binary ranking    0.6548 [0.6112,0.6962]  bulge 0.4875  mismatch 0.6859
+  graded reads      0.4714 [0.4241,0.5243]  bulge 0.3558  mismatch 0.4906
+
+  spearman binary vs graded: +0.6686
+
+paired, graded against binary, same seed and same rows
+  95%     -0.1834 [-0.2106,-0.1548]   0.0%  WORSE, clears zero
+  98.75%  -0.1834 [-0.2179,-0.1483]   0.0%  WORSE, clears zero
+
+NOTE: single seed each. Measured seed sd on this fold is 0.0381, so a
+difference below about 0.08 cannot be separated from initialisation luck
+without repeat seeds. That is what made +0.1472 collapse earlier today.

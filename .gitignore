@@ -30,6 +30,7 @@ data/*.npz
 # derived from the restricted third-party rows and tens of MB.
 results/val/
 results/val_s*/
+results/clean/
 
 # Result tables are committed as the research record; prediction dumps are not.
 results/*.npz

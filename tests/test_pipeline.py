@@ -1796,3 +1796,43 @@ def test_the_cache_returns_row_keys_on_a_hit(tmp_path):
     assert np.array_equal(hit_stats["row_keys"], miss_stats["row_keys"])
     assert hit_stats["guides"] == miss_stats["guides"] == 2
     assert hit_stats["row_keys"].size == 2
+
+
+def test_the_cache_carries_new_stats_fields_without_a_code_change(tmp_path):
+    """The cache enumerated fields by name and dropped new ones three times.
+
+    Row keys, then guide counts, then raw read values: each was added to
+    load_pairs' stats and silently absent on a cache hit, because the cache
+    wrote a hard-coded list. The third time cost a failed training run. The
+    payload is now written from the stats dict itself, so this test fails if
+    anyone goes back to enumerating.
+    """
+    from qcrispr.deep import load_pairs_cached
+
+    path = _write_aligned(
+        tmp_path / "a.csv",
+        [
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCAGG", 2000.0, start=1000),
+            _aligned_row(GUIDE_A, "GACCCTGTCCACCCCACCTCTGG", 0.0, start=2000),
+        ],
+    )
+    cache = tmp_path / "pairs.npz"
+    kwargs = dict(
+        paths=[path], label_column="reads", threshold=0.0, negative_rate=1.0,
+        seed=0, exclude_guides=None, dedupe=True, log=lambda *a: None,
+    )
+
+    miss: dict = {}
+    load_pairs_cached(cache, stats=miss, **kwargs)
+    hit: dict = {}
+    load_pairs_cached(cache, stats=hit, **kwargs)
+
+    assert sorted(miss) == sorted(hit), "a cache hit lost a stats field"
+    for key in miss:
+        a, b = miss[key], hit[key]
+        if isinstance(a, np.ndarray):
+            assert np.array_equal(a, b), f"{key} differs across the cache"
+        else:
+            assert a == b, f"{key} differs across the cache"
+    # The field that broke it: graded supervision needs read magnitudes.
+    assert np.array_equal(hit["values"], np.array([2000.0, 0.0]))
