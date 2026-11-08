@@ -602,6 +602,42 @@ of them active, so no positive was lost. Predictions are saved to
 `results/trueot_predictions.npz` so the metric can be re-analysed without
 retraining.
 
+## Reinstated: the two-model ensemble, established on uncontaminated data
+
+The ensemble recommendation was withdrawn earlier in this file on the strength
+of a comparison against a CNN whose stage one had trained on the evaluation
+guides. With that leak fixed the verdict reverses, and the reversal is the
+clearest result this project has.
+
+Clean fold, 376 positives, no decision of any kind taken on these guides:
+
+| model | AUPR | bulge | mismatch |
+|---|---|---|---|
+| trees | 0.5077 [0.4592, 0.5563] | 0.2199 | 0.5606 |
+| sequence CNN, 3 seeds | 0.5396 [0.4942, 0.5867] | 0.3617 | 0.5756 |
+| **equal-weight ensemble** | **0.5648 [0.5211, 0.6127]** | 0.3527 | 0.6047 |
+
+| paired comparison | difference, 98.33% | replicates favouring |
+|---|---|---|
+| ensemble vs trees | **+0.0572 [+0.0264, +0.0894]** | 100.0% |
+| ensemble vs CNN 3-seed | **+0.0252 [+0.0036, +0.0478]** | 99.8% |
+
+Both clear zero at the Bonferroni level for the three comparisons made on this
+fold. It is the only result here established over BOTH of its components on
+data that decided nothing.
+
+Measured Spearman between the two models is +0.0400, essentially independent,
+which is why equal weighting pays. It also fits the weighting theory: equal
+weights are optimal when component qualities match, and 0.5077 against 0.5396
+matches in a way 0.5077 against the leaked 0.6548 did not.
+
+That is the substantive point about the leak. Before the fix this same
+comparison read -0.0203 with 6.5% of replicates favouring the ensemble, and the
+recommendation was withdrawn. Inflating one component to 0.6548 made averaging
+look like dilution. The leak did not merely move a number, it inverted a
+conclusion, which is why the ordering fix below matters more than the retracted
+figure it produced.
+
 ## Withdrawn: the sequence model is not established as better
 
 The section below reported the CNN beating the trees by +0.1329 on a fold where
