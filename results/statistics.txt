@@ -1,0 +1,99 @@
+VALIDATION OF THE FAST BOOTSTRAP KERNEL
+With every multiplicity equal to one the fast kernel must return exactly
+what this project's average_precision returns.
+  TL-GRU-Reg           fast 0.5350614389  project 0.5350614389  match
+  TL-GRU-Emb-Reg       fast 0.5270137655  project 0.5270137655  match
+  TL-GRU-Class         fast 0.5379982084  project 0.5379982084  match
+  TL-GRU-Emb-Class     fast 0.4976856440  project 0.4976856440  match
+  mine                 fast 0.5336844197  project 0.5336844197  match
+  trees                fast 0.4641945884  project 0.4641945884  match
+  all agree to 1e-12, so the kernel is exact.
+
+CAN THIS BENCHMARK TELL THEIR OWN FOUR VARIANTS APART?
+The paper reports 0.535, 0.527, 0.522 and 0.498, a spread of 0.037, and
+calls them similar. 351483 rows, 100 positives.
+
+  TL-GRU-Reg        - TL-GRU-Emb-Reg    +0.0078 [-0.0270,+0.0425] half-width 0.0347  not resolved
+  TL-GRU-Reg        - TL-GRU-Class      -0.0032 [-0.0497,+0.0465] half-width 0.0481  not resolved
+  TL-GRU-Reg        - TL-GRU-Emb-Class  +0.0368 [-0.0165,+0.0858] half-width 0.0512  not resolved
+  TL-GRU-Emb-Reg    - TL-GRU-Class      -0.0109 [-0.0559,+0.0377] half-width 0.0468  not resolved
+  TL-GRU-Emb-Reg    - TL-GRU-Emb-Class  +0.0290 [-0.0112,+0.0710] half-width 0.0411  not resolved
+  TL-GRU-Class      - TL-GRU-Emb-Class  +0.0397 [-0.0084,+0.0860] half-width 0.0472  not resolved
+
+  0 of 6 pairs resolved. Median half-width 0.0470.
+  The benchmark cannot resolve a difference below about 0.05 AUPR.
+  Their reported spread of 0.037 is 1.3 times smaller than that.
+  Positives needed to resolve 0.037, assuming 1/sqrt scaling: about 161,
+  which is roughly 2 times this benchmark.
+
+POSITIVES PER sgRNA, THE CLUSTERING ROW RESAMPLING IGNORES
+  GAAGGCTGAGATCCTGGAGGNGG      68003 rows   33 positives
+  GGACTGAGGGCCATGGACACNGG      41058 rows   13 positives
+  GTCCCTAGTGGCCCCACTGTNGG      19219 rows   10 positives
+  GCTGGTACACGGCAGGGTCANGG      25713 rows    9 positives
+  GTAACGGCAGACTTCTCCACNGG      16635 rows    9 positives
+  AACTGAGTCCCAAGGTGGGTNGG      32056 rows    8 positives
+  TGAGAAGCCTGGCTGAATTANGG      31669 rows    8 positives
+  GTCAGGGTTCTGGATATCTGNGG      36195 rows    7 positives
+  TGGTAATGATGGCTTCAACANGG      36184 rows    2 positives
+  GAGAATCAAAATCGGTGAATNGG      44751 rows    1 positives
+
+MY ENSEMBLE AGAINST EACH OF THEIRS, BOTH UNCERTAINTY MODELS
+2000 resamples each.
+
+  TL-GRU-Reg   mine 0.5337   theirs 0.5351
+    row level    -0.0003 [-0.0560,+0.0573]  half 0.0567   49.6%  contains zero
+    sgRNA level  -0.0125 [-0.0906,+0.0744]  half 0.0825   39.1%  contains zero
+    the honest interval is 1.5 times wider
+
+  TL-GRU-Emb-Reg   mine 0.5337   theirs 0.5270
+    row level    +0.0086 [-0.0424,+0.0604]  half 0.0514   64.3%  contains zero
+    sgRNA level  +0.0028 [-0.0605,+0.0642]  half 0.0624   53.4%  contains zero
+    the honest interval is 1.2 times wider
+
+  TL-GRU-Class   mine 0.5337   theirs 0.5380
+    row level    -0.0032 [-0.0648,+0.0583]  half 0.0616   47.9%  contains zero
+    sgRNA level  -0.0065 [-0.0823,+0.0593]  half 0.0708   44.3%  contains zero
+    the honest interval is 1.1 times wider
+
+  TL-GRU-Emb-Class   mine 0.5337   theirs 0.4977
+    row level    +0.0357 [-0.0235,+0.0930]  half 0.0583   87.0%  contains zero
+    sgRNA level  +0.0348 [-0.0376,+0.0934]  half 0.0655   86.2%  contains zero
+    the honest interval is 1.1 times wider
+
+COMBINING THE TWO FAMILIES
+Equal-weight rank averages, nothing fitted. Their best is TL-GRU-Class.
+The decision to try this came from a rank correlation measured on these
+same rows, so it is test-set-informed even though the rule fits nothing.
+
+  model                        AUPR
+  mine                       0.5337
+  their best                 0.5380
+  their four pooled          0.5451
+  mine + their best          0.5801
+  mine + their pool          0.5733
+  all eight components       0.5739
+
+Bonferroni over 6 comparisons gives alpha 0.0083.
+Both uncertainty models shown; the sgRNA one is the one to believe.
+
+  mine + their best      vs their best row   +0.0423 [-0.0016,+0.0869]  99.3%  contains zero
+                                       sgRNA +0.0369 [-0.0253,+0.0944]  95.1%  contains zero
+  mine + their best      vs mine       row   +0.0455 [-0.0041,+0.0965]  99.0%  contains zero
+                                       sgRNA +0.0434 [+0.0039,+0.1041]  99.9%  CLEARS ZERO
+
+  mine + their pool      vs their best row   +0.0352 [-0.0206,+0.0996]  94.2%  contains zero
+                                       sgRNA +0.0313 [-0.0217,+0.0753]  95.5%  contains zero
+  mine + their pool      vs mine       row   +0.0384 [-0.0011,+0.0800]  99.4%  contains zero
+                                       sgRNA +0.0380 [+0.0075,+0.0768]  99.9%  CLEARS ZERO
+
+  all eight components   vs their best row   +0.0359 [-0.0220,+0.1028]  94.3%  contains zero
+                                       sgRNA +0.0329 [-0.0225,+0.0771]  95.4%  contains zero
+  all eight components   vs mine       row   +0.0391 [+0.0015,+0.0778]  99.6%  CLEARS ZERO
+                                       sgRNA +0.0396 [+0.0142,+0.0748] 100.0%  CLEARS ZERO
+
+spearman, mine against each of theirs:
+  TL-GRU-Reg           -0.4497
+  TL-GRU-Emb-Reg       -0.2484
+  TL-GRU-Class         +0.4291
+  TL-GRU-Emb-Class     +0.4525

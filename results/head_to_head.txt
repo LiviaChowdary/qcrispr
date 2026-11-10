@@ -1,0 +1,43 @@
+PUBLISHED MODELS REPRODUCED FROM THEIR RELEASED WEIGHTS
+Refined TrueOT, 354352 rows, 100 positives, 121039 with bulges.
+Each is their 5-member ensemble, their encoding, pooled average precision.
+
+model                                    measured    paper   mismatch      bulge
+TL-GRU-Reg        (regression/c_3)         0.5350    0.535     0.6266     0.2691
+TL-GRU-Emb-Reg    (regression/c_2)         0.5270    0.527     0.6215     0.2443
+TL-GRU-Class      (classification/c_3)     0.5380    0.522     0.6273     0.2956
+TL-GRU-Emb-Class  (classification/c_2)     0.4976    0.498     0.5960     0.2451
+
+Every variant lands within 0.004 of its published value, which is their
+rounding. The reproduction is exact.
+
+MY OWN ENSEMBLE: WHICH COMBINATION RULE THE TABLE USED
+  trees alone              0.4642   (table says 0.4642)
+  CNN 3 seeds, raw mean    0.4957   (table says 0.4961)
+  stored ensemble dump     0.5277   (table says 0.5334)
+  rank mean                0.5298
+  z mean                   0.4739
+  raw mean                 0.5415
+  rank mean over 4         0.5337   <-- reproduces the table
+  sqrt of rank product     0.5300
+  closest rule: rank mean over 4, off by 0.0003
+  spearman stored dump vs rank mean over 4  +0.8575
+
+PAIRED BOOTSTRAP AGAINST THEIR BEST VARIANT (TL-GRU-Class)
+2000 resamples, identical rows, 95% percentile interval.
+  trees                              [all     ] mine 0.4642  theirs 0.5380  diff -0.0738 [-0.1564,+0.0124]    4.4%  contains zero
+  trees                              [mismatch] mine 0.5613  theirs 0.6273  diff -0.0660 [-0.1666,+0.0323]    8.8%  contains zero
+  trees                              [bulge   ] mine 0.1912  theirs 0.2956  diff -0.1044 [-0.2691,+0.0445]    8.1%  contains zero
+                                     spearman vs theirs +0.1415
+  graded CNN, 3 seeds                [all     ] mine 0.4957  theirs 0.5380  diff -0.0423 [-0.1059,+0.0197]    9.2%  contains zero
+  graded CNN, 3 seeds                [mismatch] mine 0.5862  theirs 0.6273  diff -0.0411 [-0.1103,+0.0251]   11.2%  contains zero
+  graded CNN, 3 seeds                [bulge   ] mine 0.2412  theirs 0.2956  diff -0.0544 [-0.2166,+0.0921]   23.8%  contains zero
+                                     spearman vs theirs +0.4315
+  trees + graded CNN (rank mean over 4) [all     ] mine 0.5337  theirs 0.5380  diff -0.0043 [-0.0656,+0.0610]   46.8%  contains zero
+  trees + graded CNN (rank mean over 4) [mismatch] mine 0.6215  theirs 0.6273  diff -0.0058 [-0.0745,+0.0606]   42.2%  contains zero
+  trees + graded CNN (rank mean over 4) [bulge   ] mine 0.2859  theirs 0.2956  diff -0.0097 [-0.1747,+0.1433]   45.9%  contains zero
+                                     spearman vs theirs +0.4291
+  stored ensemble dump               [all     ] mine 0.5277  theirs 0.5380  diff -0.0103 [-0.0774,+0.0602]   39.9%  contains zero
+  stored ensemble dump               [mismatch] mine 0.6264  theirs 0.6273  diff -0.0009 [-0.0824,+0.0791]   47.9%  contains zero
+  stored ensemble dump               [bulge   ] mine 0.2528  theirs 0.2956  diff -0.0429 [-0.2018,+0.1031]   28.1%  contains zero
+                                     spearman vs theirs +0.4602

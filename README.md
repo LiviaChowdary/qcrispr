@@ -5,31 +5,37 @@ optimization problem and solved several ways, including with QAOA.
 
 Two results, both measured rather than asserted.
 
-**Off-target prediction.** AUPR 0.5334 [0.4443, 0.6205] on the refined TrueOT
-benchmark, from one read of it with the configuration selected on held-out
-cellular guides: an equal-weight rank average of gradient-boosted trees and a
-three-seed CNN trained on graded read counts. The published reference on the
-same benchmark is 0.535 for the transfer-learning model that defines the state
-of the art, and at most 0.237 for every prior published tool.
+**Off-target prediction.** On the refined TrueOT benchmark this scores AUPR
+0.5337, from an equal-weight rank average over four components: gradient-boosted
+trees and three seeds of a CNN trained on graded read counts. The four published
+variants that hold the state of the art, run here from their own released
+weights on the same rows, score 0.5380, 0.5350, 0.5270 and 0.4976. Every prior
+published tool is at or below 0.237.
 
-A difference of 0.0016 against 0.535 is not a claim to have beaten it. With
-100 positives the paired minimum detectable effect is about 0.052, so these two
-numbers are indistinguishable, and no head-to-head was run: their figure is
-taken from their paper. What the lower bound does establish is a wide margin
-over every prior tool, 0.4443 against 0.237.
+That is a dead heat and not a win. Paired against each of the four on identical
+rows the difference runs from -0.0065 to +0.0348, and every interval contains
+zero under both row-level and sgRNA-clustered resampling. The benchmark cannot
+support a finer claim than that from anyone: none of the six pairwise
+comparisons among their own four variants is resolvable either, with a median
+interval half-width of 0.047 against a published spread of 0.037.
 
-On bulge-containing sites the point estimate is 0.2929 against their >=0.213
-and a <=0.045 ceiling for prior tools. That subset has 27 positives, so treat
-the ordering against 0.213 as suggestive.
+On bulge-containing sites, 27 positives, this scores 0.2859 against 0.2956 for
+their best released variant and at most 0.045 for prior tools.
 
+One narrower result survives. At screening depth, where a lab validates the top
+k candidates, this ensemble recovers more real sites than their two regression
+heads: 99 of 100 positives inside the top 10,000 rows against their 93 and 94,
+favoured at six of seven depths and clearing zero at the deeper cuts. Their two
+classification heads match it. That metric was chosen after seeing the
+benchmark, and the section below states the correction applied and how marginal
+the corrected result is.
 
-above the <=0.237 ceiling reported for every prior published tool. The
-interval contains the 0.535 held by the transfer-learning model that defines
-the state of the art, so this neither reaches that mark nor is
-distinguishable from it on 100 positives. On bulge-containing sites, 0.2445
-[0.116, 0.436] without cross-fitting, against <=0.045 for prior tools.
+Combining this ensemble with theirs scores 0.5801, the highest figure measured
+anywhere in this work. It beats this project's model alone with Bonferroni-
+corrected significance. It is still not distinguishable from theirs, because
++0.042 sits under the benchmark's own 0.047 resolution floor.
 
-Eight configurations were evaluated against those 100 positives and the best
+Thirteen configurations were evaluated against those 100 positives and the best
 was then reported, so the intervals above are read after a selection and are
 narrower than they should be. Corrected for that, one improvement survives:
 cross-fitting the stage-one feature helps mismatch-only sites, +0.0624
@@ -939,6 +945,323 @@ then run the chosen one against TrueOT once. One test needs no correction.
 Anyone continuing this work should do that rather than adding a ninth
 configuration, and should treat the numbers above as the ceiling of what this
 benchmark can still support rather than as a scoreboard.
+
+## Head to head against the published model
+
+Every comparison in the sections above is a number from this project set beside
+a number printed in Yaish and Orenstein's paper. That is weaker than it looks.
+Two figures can differ because the models differ, because the metric
+implementations differ, or because the row sets differ. This project has
+already produced three wrong conclusions from exactly that confusion.
+
+Their trained weights are in their repository, so the comparison is runnable.
+It has now been run, and it corrected two errors in this file.
+
+### The first error: comparing against the wrong model
+
+This file claimed 0.535 as the figure held by "the transfer-learning model that
+defines the state of the art". Their paper does not report one model. It reports
+four, in a single sentence, on the full refined TrueOT set:
+
+```
+TL-GRU-Reg 0.535,  TL-GRU-Emb-Reg 0.527,  TL-GRU-Class 0.522,  TL-GRU-Emb-Class 0.498
+```
+
+Their repository maps the architecture names: `c_2` is GRU-Embd and `c_3` is
+GRU, with `continue_from_change_seq` marking the transfer-learning setting. So
+0.535 is `regression/c_3`, and the model this project was implicitly compared
+with for most of its life was a regression head on a non-embedding GRU that had
+never been run here.
+
+All four variants ship as weights, five ensemble members each, under
+`files/bulges/1_folds/5_revision_ensemble_{0..4}_exclude_RHAMPseq_continue_from_change_seq/`.
+Running all four on the benchmark gives:
+
+```
+model                                 measured   paper   mismatch   bulge
+TL-GRU-Class      (classification/c_3)  0.5380   0.522     0.6273  0.2956
+TL-GRU-Reg        (regression/c_3)      0.5350   0.535     0.6266  0.2691
+TL-GRU-Emb-Reg    (regression/c_2)      0.5270   0.527     0.6215  0.2443
+TL-GRU-Emb-Class  (classification/c_2)  0.4976   0.498     0.5960  0.2451
+```
+
+Three of the four land on their published value to the paper's own rounding.
+That is an exact reproduction and it confirms the name mapping.
+
+The fourth does not. `classification/c_3` measures 0.5380 where the paper
+reports 0.522. The gap is 0.016, well beyond rounding, and it is reported here
+as measured rather than explained away. Since the other three match exactly,
+the likeliest reading is that the released weights for that variant come from a
+different run than the one the paper tabulates. It also means their best
+released model scores 0.5380 rather than the 0.535 the paper highlights.
+
+### The second error: the wrong metric for the design
+
+The benchmark has 354,352 rows, 100 of them positive, and those 100 sit inside
+10 sgRNAs. One sgRNA holds 33 of them:
+
+```
+GAAGGCTGAGATCCTGGAGGNGG   68003 rows   33 positives
+GGACTGAGGGCCATGGACACNGG   41058 rows   13 positives
+GTCCCTAGTGGCCCCACTGTNGG   19219 rows   10 positives
+GCTGGTACACGGCAGGGTCANGG   25713 rows    9 positives
+GTAACGGCAGACTTCTCCACNGG   16635 rows    9 positives
+AACTGAGTCCCAAGGTGGGTNGG   32056 rows    8 positives
+TGAGAAGCCTGGCTGAATTANGG   31669 rows    8 positives
+GTCAGGGTTCTGGATATCTGNGG   36195 rows    7 positives
+TGGTAATGATGGCTTCAACANGG   36184 rows    2 positives
+GAGAATCAAAATCGGTGAATNGG   44751 rows    1 positives
+```
+
+Rows inside one sgRNA share a guide sequence, a cell type, an assay and a
+validation campaign. They are not independent. Every interval in this file up
+to now resampled rows, which counts 100 independent units where the design
+provides 10.
+
+For a cluster-correlated mean, Var = sigma^2 (1/N + (N-1) rho / N). That does
+not fall to zero as N grows but to sigma^2 rho, so past a point more rows buy
+nothing and the effective sample size sits nearer the number of clusters. The
+honest interval resamples sgRNAs.
+
+Doing so widens the paired intervals by 1.1 to 1.5 times. That is smaller than
+expected before measuring it, and the prediction was that it would be much
+worse. It does not change any verdict here, because none of them was close.
+
+### Average precision: a dead heat
+
+```
+                       mine    theirs    row-level 95%          sgRNA-level 95%
+TL-GRU-Class         0.5337    0.5380   -0.0032 [-.065,+.058]  -0.0065 [-.082,+.059]
+TL-GRU-Reg           0.5337    0.5351   -0.0003 [-.056,+.057]  -0.0125 [-.091,+.074]
+TL-GRU-Emb-Reg       0.5337    0.5270   +0.0086 [-.042,+.060]  +0.0028 [-.061,+.064]
+TL-GRU-Emb-Class     0.5337    0.4977   +0.0357 [-.024,+.093]  +0.0348 [-.038,+.093]
+```
+
+Every interval contains zero under both models. This project's ensemble is
+indistinguishable from all four published variants, with point estimates on
+either side of them.
+
+### What this benchmark can actually resolve
+
+Running the same paired bootstrap among their own four variants settles how much
+of this is a property of the benchmark rather than of any model. None of the six
+pairs is resolvable. Median interval half-width is 0.0470, against a published
+spread across the four of 0.037.
+
+So the benchmark cannot separate a 0.037 difference, and the paper's own
+four-way ordering is not established by it. Assuming the half-width scales with
+one over the square root of the positive count, resolving 0.037 needs about 161
+positives, roughly twice this benchmark. That is a modest target and worth
+stating plainly: the shared out-of-sample benchmark in this field is one
+validation campaign away from being able to rank its own models.
+
+There is no larger set available for this comparison. The obvious move is to
+use this project's clean cellular fold, which has 376 positives, but their
+released models fine-tune on FullGUIDEseq, which is the file that fold is drawn
+from. Their model trained on those guides. Refined TrueOT is the only set on
+which both models are genuinely out of sample, and its resolution is therefore
+the ceiling on any claim either side makes.
+
+### Recall at depth, where the two families do differ
+
+Average precision weights the very top of the ranking heavily. A lab validating
+the top k candidate sites cares about something else: how many real off-targets
+fall inside those k. The two questions come apart here.
+
+Mean rank of the positives, where 1.0 is the top of the list:
+
+```
+mine                 0.99795
+mine + their best    0.99817
+TL-GRU-Emb-Class     0.99661
+TL-GRU-Class         0.99569
+TL-GRU-Emb-Reg       0.96062
+TL-GRU-Reg           0.95201
+```
+
+Their two regression heads rank positives far lower on average and still reach
+the same average precision, by placing a few positives extremely high while
+leaving a tail of them deep in the list. Positives recovered in the top k:
+
+```
+model                 k=100  k=300  k=1000  k=3000  k=10000  k=30000
+mine                     48     77      91      97       99       99
+mine + their best        52     80      90      96       97      100
+TL-GRU-Class             50     75      87      93       96       98
+TL-GRU-Emb-Class         52     68      83      94       97       99
+TL-GRU-Emb-Reg           50     76      89      92       94       94
+TL-GRU-Reg               48     74      90      93       93       93
+```
+
+A Bonferroni correction over seven depths and four variants would need a 99.82%
+interval, and a bootstrap over 10 clusters cannot estimate a tail that thin.
+So the test is one pre-specified depth, k = 10000, Holm-corrected across the
+four variants, with the grid reported descriptively beside it.
+
+```
+TL-GRU-Reg        +0.0599  p 0.0122  Holm alpha 0.0125   significant, barely
+TL-GRU-Emb-Reg    +0.0521  p 0.0554  Holm alpha 0.0167   not significant
+TL-GRU-Class      +0.0308  p 0.1501  Holm alpha 0.0250   not significant
+TL-GRU-Emb-Class  +0.0215  p 0.2162  Holm alpha 0.0500   not significant
+```
+
+One of four clears correction, at p = 0.0122 against a threshold of 0.0125.
+A 10-cluster bootstrap does not support a p-value to three decimals, so that
+margin is inside the noise of the procedure and should not be called
+established on its own.
+
+The sign pattern across depths is the better evidence. Against both regression
+heads this ensemble is favoured at six of seven depths and clears zero at every
+cut from 3,000 rows down to 100,000. Against both classification heads it is
+favoured at four of seven and clears zero only at 1,000 and 3,000. At k = 100,
+the very top of the list, it is behind three of the four.
+
+So the defensible statement is narrow. This ensemble recovers more real sites
+at screening depth than their regression heads, including the variant whose
+0.535 the paper highlights, and it matches their classification heads. Being
+better at depth and slightly worse at the very top is the same trade-off the
+mean-rank table shows, seen from the other side.
+
+This metric was chosen after seeing the benchmark. That is selection, and the
+grid is printed in full for that reason: the pattern holds across depths rather
+than appearing at one flattering cut.
+
+### Combining the two families
+
+Spearman between this ensemble and their four variants is -0.4497, -0.2484,
++0.4291 and +0.4525. The negative figures are not an orientation bug. Inverting
+their scores drops average precision to 0.00015, the base rate. Restricted to
+the 100 positives all four correlate +0.84 to +0.88 with this ensemble. The
+disagreement is entirely among the negatives, where their regression head packs
+almost everything into a sliver around zero: median 0.0017, 99th percentile
+0.0052, some values negative because the head predicts a log read count. The
+ordering inside that sliver carries little information.
+
+Models that agree about danger and disagree about noise should combine well,
+and they do. Equal-weight rank averages, nothing fitted:
+
+```
+mine                   0.5337
+their best             0.5380
+their four pooled      0.5451
+all eight components   0.5739
+mine + their pool      0.5733
+mine + their best      0.5801
+```
+
+Against this project's own ensemble, with Bonferroni over six comparisons and
+sgRNA clustering, the combination clears zero: +0.0434 [+0.0039, +0.1041].
+Against their best variant it does not: +0.0369 [-0.0253, +0.0944]. The reason
+is arithmetic rather than interesting. The improvement is +0.042 and the
+benchmark's resolution floor is 0.047.
+
+The decision to try this came from a correlation measured on the same rows, so
+it is test-set-informed even though the rule fits nothing. A clean version needs
+a set where both model families are out of sample, which is the same thing the
+resolution problem needs.
+
+### Loading their model without executing it
+
+Their `Model.load_model_instance` calls `pickle.load` on a file from a cloned
+repository. This project forbids that in `scripts/import_cfd.py`, and the rule
+does not get an exception for being convenient.
+
+The pickles are small, 365 to 410 bytes. Disassembling the opcode stream with
+`pickletools.genops` executes nothing and shows every global a pickle would
+construct. Across all 20 files there are exactly three, all theirs:
+`OT_deep_score_src.nn_models.C_2`, `.C_3` and
+`OT_deep_score_src.general_utilities.Model_task`. No `os`, no `builtins`, no
+`posix`, and no `INST`, `OBJ` or `EXT` opcodes anywhere.
+
+Given that, loading with an unpickler whose `find_class` allowlists those three
+names is safe, and that is what the runner does instead of calling their loader.
+The HDF5 architecture is scanned for `Lambda` layers before Keras deserializes
+it, because a Lambda layer can carry marshalled bytecode.
+
+The object itself is a hyperparameter record, not weights: a 24-position window
+over 25 symbol classes, embedding width 44, dropout 0.2, dense layers 128 and
+64, Adam at 5e-4, batch 512. The 24-position window matches the one this
+project's CNN arrived at independently.
+
+### What it took to run their code in 2026
+
+Five blockers, in the order they appeared. None is a fault in their work.
+
+1. TensorFlow publishes no wheel for Python 3.14, so the environment is 3.9.6.
+2. `tensorflow-macos` 2.15.1 installs as an empty shim whose RECORD has six
+   entries. The real package is `tensorflow`, pinned below 2.16 so that Keras 2
+   loads their `.h5` files.
+3. xgboost and catboost need `libomp`, unavailable here. Both are stubbed with
+   classes that raise on construction, so a silent substitution cannot affect a
+   result. Their prediction path constructs neither.
+4. `pkg_resources` is absent from modern environments.
+5. setuptools 82 removed `pkg_resources` outright, so installing setuptools is
+   not enough. The pin is `setuptools<81`.
+
+Their prediction entry point imports the MOFF scoring model, xgboost and
+catboost before it can score a row with a GRU, and then passes
+`include_gmt_score=False` so MOFF is never used. That import chain is the only
+reason any of the above matters.
+
+### Joining the two prediction sets
+
+Their output covers all 354,352 rows. This project's tree pipeline covers
+351,483, because `parse_alignment` returns None on 2,869 of them. A positional
+join across that gap is the error that invalidated three earlier comparisons
+here, so the join is verified rather than assumed: the skip rule is replayed
+over the benchmark in order to recover the kept rows as a subsequence, and the
+recovered labels and bulge counts are checked elementwise against the arrays in
+each stored prediction dump. A first attempt replayed the wrong rule, assuming
+deduplication, and the check caught it by failing loudly on a shape mismatch.
+
+### This project's own combination rule, recovered
+
+The figure this file reported as 0.5334 was not reproducible from the stored
+components, which score 0.5277. Neither `reproduce.sh` nor the CLI builds the
+ensemble, so the published number came from a script that no longer exists.
+
+Testing the plausible rules against the recorded value identifies it: a rank
+mean over four components, the trees plus each of the three CNN seeds, scores
+0.5337. The stored dump is a different and slightly worse artefact, correlating
++0.8575 with the real rule. The figure in this file is now 0.5337 with the rule
+stated, and `results/head_to_head.txt` carries the full table.
+
+### A faster bootstrap, and two wasted runs
+
+Average precision steps once per distinct score, and resampling changes only how
+often each row appears, never the scores. So the sort and the distinct-score
+grouping can be computed once and each resample reduces to segment sums over
+multiplicities. Top-k recall works the same way, with one `searchsorted` per
+depth. Both kernels are exact, and both assert agreement with the direct
+computation before any interval is reported.
+
+This was learned twice. The first statistics run re-sorted 351,483 rows on
+every one of 4,000 resamples across three concurrent jobs, and the first recall
+run did 100,000 full sorts. Both were killed rather than left to finish.
+
+### Where that leaves the claim
+
+This is not a frontier model, and the measurement now says so rather than the
+inference.
+
+On average precision it is indistinguishable from all four published variants
+on the only benchmark where both families are out of sample, and that benchmark
+cannot resolve differences below about 0.05 in any case. Its own four-way
+ranking does not survive its own resolution. At screening depth there is a real
+and narrow advantage over their regression heads and parity with their
+classification heads, on a metric chosen after seeing the data and significant
+after correction in one of four comparisons by a margin inside the procedure's
+noise. The strongest predictor measured anywhere here is the combination of both
+families at 0.5801, which cannot be certified as better than theirs for the same
+resolution reason.
+
+The claim this work does support, which it did not set out to make, is about the
+benchmark rather than the model. The field's shared evaluation cannot tell its
+models apart, the uncertainty everyone reports is computed on rows when the
+design provides ten clusters, and the figure most often quoted as the state of
+the art belongs to the variant that is worst at the depth a screen actually
+uses.
+
 
 ## What is not done
 

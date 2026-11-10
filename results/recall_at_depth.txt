@@ -1,0 +1,83 @@
+POSITIVES RECOVERED IN THE TOP k, of 100 total, 351483 rows
+A lab validating the top k candidate sites recovers this many real ones.
+
+  model                    k=100    k=300   k=1000   k=3000  k=10000  k=30000 k=100000
+  mine                        48       77       91       97       99       99      100
+  mine + their best           52       80       90       96       97      100      100
+  TL-GRU-Reg                  48       74       90       93       93       93       94
+  TL-GRU-Emb-Reg              50       76       89       92       94       94       95
+  TL-GRU-Class                50       75       87       93       96       98      100
+  TL-GRU-Emb-Class            52       68       83       94       97       99      100
+
+MEAN RANK OF THE POSITIVES (1.0 is the top of the list)
+  mine                 0.99795
+  mine + their best    0.99817
+  TL-GRU-Reg           0.95201
+  TL-GRU-Emb-Reg       0.96062
+  TL-GRU-Class         0.99569
+  TL-GRU-Emb-Class     0.99661
+
+Their two regression heads rank positives far lower on average yet reach
+the same average precision. Their AP comes from placing a few positives
+very high while leaving a tail of positives deep in the list. For a screen
+that validates the top k, that tail is the thing that matters.
+
+kernel check: fast top-k equals the direct computation exactly.
+
+PRIMARY TEST: k = 10000 (2.8% depth), Holm across the four variants
+20000 sgRNA-clustered resamples. Difference is mine minus theirs, as a
+fraction of the positives present in each resample.
+
+  TL-GRU-Reg         diff +0.0599  p 0.0122  Holm alpha 0.0125  98.75% interval [+0.0116,+0.1231]
+                     SIGNIFICANT after Holm
+  TL-GRU-Emb-Reg     diff +0.0521  p 0.0554  Holm alpha 0.0167  98.33% interval [+0.0000,+0.1596]
+                     not significant after Holm
+  TL-GRU-Class       diff +0.0308  p 0.1501  Holm alpha 0.0250  97.50% interval [+0.0000,+0.0870]
+                     not significant after Holm
+  TL-GRU-Emb-Class   diff +0.0215  p 0.2162  Holm alpha 0.0500  95.00% interval [+0.0000,+0.0563]
+                     not significant after Holm
+
+SECONDARY: full grid, 95%% clustered intervals, uncorrected.
+Across 28 such intervals roughly 1.4 clear zero by chance, so the sign
+pattern across depths is the evidence, not any single row.
+
+  TL-GRU-Reg
+    k=100     -0.0039 [-0.1220,+0.1250]   42.5% 
+    k=300     +0.0016 [-0.1227,+0.1165]   48.8% 
+    k=1000    +0.0111 [-0.0455,+0.0556]   66.6% 
+    k=3000    +0.0457 [+0.0109,+0.0816]   98.4% clears zero
+    k=10000   +0.0599 [+0.0200,+0.1064]   99.4% clears zero
+    k=30000   +0.0610 [+0.0241,+0.1075]   99.7% clears zero
+    k=100000  +0.0622 [+0.0261,+0.1158]   99.9% clears zero
+    point estimate favours mine at 6 of 7 depths
+
+  TL-GRU-Emb-Reg
+    k=100     -0.0065 [-0.0978,+0.0847]   39.3% 
+    k=300     +0.0019 [-0.0787,+0.0889]   45.0% 
+    k=1000    +0.0238 [-0.0313,+0.0704]   82.4% 
+    k=3000    +0.0551 [+0.0000,+0.1154]   97.0% 
+    k=10000   +0.0521 [+0.0000,+0.1316]   97.2% 
+    k=30000   +0.0532 [+0.0093,+0.1327]   98.2% clears zero
+    k=100000  +0.0540 [+0.0141,+0.1176]   99.4% clears zero
+    point estimate favours mine at 6 of 7 depths
+
+  TL-GRU-Class
+    k=100     -0.0395 [-0.1429,+0.0441]   15.3% 
+    k=300     -0.0044 [-0.1067,+0.0962]   43.5% 
+    k=1000    +0.0488 [+0.0133,+0.0976]   99.4% clears zero
+    k=3000    +0.0514 [+0.0182,+0.1000]   99.8% clears zero
+    k=10000   +0.0308 [+0.0000,+0.0778]   92.5% 
+    k=30000   +0.0097 [-0.0267,+0.0485]   59.2% 
+    k=100000  +0.0000 [+0.0000,+0.0000]    0.0% 
+    point estimate favours mine at 4 of 7 depths
+
+  TL-GRU-Emb-Class
+    k=100     -0.0175 [-0.1048,+0.0781]   30.5% 
+    k=300     +0.0738 [-0.0200,+0.1731]   92.6% 
+    k=1000    +0.0839 [+0.0000,+0.1533]   97.2% 
+    k=3000    +0.0337 [+0.0000,+0.0667]   94.7% 
+    k=10000   +0.0215 [+0.0000,+0.0563]   89.2% 
+    k=30000   -0.0012 [-0.0247,+0.0000]    2.0% 
+    k=100000  +0.0000 [+0.0000,+0.0000]    0.0% 
+    point estimate favours mine at 4 of 7 depths
+
