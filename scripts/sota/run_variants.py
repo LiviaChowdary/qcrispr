@@ -15,7 +15,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 SE = os.path.join(ROOT, "external", "sota_eval")
 RES = os.path.join(ROOT, "results")
 SCR = os.path.join(SE, "out")
-BENCH = os.path.join(ROOT, "external", "crispr_bulge", "datasets", "Refined_TrueOT.csv")
+BENCH = os.environ.get("QC_BENCH") or os.path.join(
+    ROOT, "external", "crispr_bulge", "datasets", "Refined_TrueOT.csv")
 import io
 import json
 import os
@@ -84,8 +85,16 @@ def main():
     variants = [("regression", "c_3", "TL-GRU-Reg", 0.535),
                 ("regression", "c_2", "TL-GRU-Emb-Reg", 0.527),
                 ("classification", "c_3", "TL-GRU-Class", 0.522)]
+    # QC_VARIANTS="classification/c_3,regression/c_2" scores a subset, so the
+    # variants can be split across processes instead of run end to end.
+    want = os.environ.get("QC_VARIANTS")
+    if want:
+        keep = {w.strip() for w in want.split(",") if w.strip()}
+        variants = [v for v in variants if "%s/%s" % (v[0], v[1]) in keep]
+        if not variants:
+            raise SystemExit("QC_VARIANTS matched nothing: %r" % want)
 
-    outdir = os.path.join(SE, "out")
+    outdir = os.environ.get("QC_OUT") or os.path.join(SE, "out")
     os.makedirs(outdir, exist_ok=True)
     chunk = 40000
     for head, arch, label, reported in variants:
