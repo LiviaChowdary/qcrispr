@@ -857,6 +857,20 @@ def cmd_deep(args) -> None:
     device = pick_device(args.device)
     print(f"device: {device}")
 
+    # Fail before stage one rather than after it. Only the 'rank' stage-two
+    # branch concatenates the CrisprNet rows onto the fit set; under 'graded'
+    # and 'bce' they were loaded and silently dropped, and the printed
+    # "987 cellular + 5,149 CrisprNet" line made the run look like it had
+    # trained on them. CrisprNet labels are binary, so routing it into 'graded'
+    # needs a gain rule for rows that have a label and no read count, which is
+    # a modelling decision and not a plumbing one.
+    if args.crisprnet and args.loss != "rank":
+        raise SystemExit(
+            "--crisprnet only reaches stage two under --loss rank; "
+            f"got --loss {args.loss}. Re-run with --loss rank, or drop "
+            "--crisprnet to train on the cellular fit fold alone."
+        )
+
     excluded = guides_in_csv(args.test)
     print(f"excluding {len(excluded)} benchmark guides from both training sources")
 
@@ -1051,11 +1065,20 @@ def cmd_deep(args) -> None:
     )
 
     # Optional third source for stage two. CrisprNet carries 13,987 positives
-    # against the 1,633 the cellular fit fold gives, and none of the ten
-    # benchmark guides appear in it. But 34 of its guides DO appear in the
-    # cellular assays, so the held-out stop and clean folds must be excluded
-    # from it as well: otherwise a guide reserved for evaluation re-enters
-    # training through the side door and the clean fold stops being clean.
+    # against the 1,633 the cellular fit fold gives, but how many survive
+    # depends on the benchmark. Against Refined TrueOT's 10 guides none are
+    # excluded. Against the 36-guide held-out set 33 of CrisprNet's 1,087
+    # guides overlap, which drops 1,531,836 of its 1,805,433 rows and 8,838 of
+    # its 13,987 positives, leaving 5,149. Its guides also recur in the
+    # cellular assays, so the held-out stop and clean folds must be excluded as
+    # well: otherwise a guide reserved for evaluation re-enters training
+    # through the side door and the clean fold stops being clean.
+    #
+    # Only the 'rank' branch below reads extra_g/extra_t/extra_y. The guard at
+    # the top of this function refuses the other losses rather than loading the
+    # file, printing a combined positive count and then discarding it, which is
+    # what it used to do: a five-config sweep read as a success while two of its
+    # configs were bit-for-bit the baseline.
     extra_g = extra_t = extra_y = extra_ids = None
     fit_mask_for_weights = fit
     if args.crisprnet:
