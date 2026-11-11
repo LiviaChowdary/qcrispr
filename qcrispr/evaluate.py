@@ -379,3 +379,45 @@ def write_results(reports: dict[str, ModelReport], path: str | Path) -> None:
                     f"{s.model}\t{s.guide_index}\t{s.n_sites}\t{s.n_active}\t"
                     f"{s.aupr:.6f}\t{s.spearman:.6f}\n"
                 )
+
+
+def macro_average_precision(
+    labels: np.ndarray,
+    scores: np.ndarray,
+    guide_ids: np.ndarray,
+    min_positives: int = 1,
+) -> float:
+    """Mean of per-guide average precision, over guides carrying positives.
+
+    `average_precision` pools every row, so the guides with the most measured
+    sites decide the number. On the 36-guide held-out set two guides hold 173
+    and 136 of the 576 positives, and pooling lets those two speak for the
+    other 34. Yaish and Orenstein say the same of their own benchmark: scoring
+    all sgRNAs together "is not informative". A design decision concerns one
+    guide at a time, so the per-guide mean is the quantity that matters.
+
+    The two disagree sharply enough to reorder models. Their regression/c_2
+    variant leads on the per-guide mean at 0.6852 while classification/c_3
+    leads pooled at 0.4671, and a config selected on pooled validation AUPR
+    came first pooled and sixth of fourteen per guide.
+
+    `min_positives` exists because average precision on a guide with two
+    positives takes only a handful of values, so such guides carry little
+    information and a great deal of variance: dropping guides under three
+    positives on that benchmark costs 1.4% of the positives and halves the
+    standard deviation of a paired difference, from 0.1030 to 0.0565. The
+    default of 1 keeps every guide that has any positive, since a guide with
+    none has no defined average precision.
+    """
+    labels = np.asarray(labels)
+    scores = np.asarray(scores)
+    guide_ids = np.asarray(guide_ids)
+    per = []
+    for g in np.unique(guide_ids):
+        mask = guide_ids == g
+        if int(labels[mask].sum()) < max(1, min_positives):
+            continue
+        per.append(average_precision(labels[mask], scores[mask]))
+    if not per:
+        return 0.0
+    return float(np.mean(per))

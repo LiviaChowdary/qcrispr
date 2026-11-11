@@ -921,6 +921,16 @@ def cmd_deep(args) -> None:
     if cell_y[val].sum() == 0 or cell_y[clean].sum() == 0:
         raise SystemExit("a split has no active sites; raise --splits")
     validation = (cell_g[val], cell_t[val], cell_y[val])
+    # Which guide each early-stop row came from. Supplied to the trainers only
+    # under --select-macro, where the restored checkpoint is chosen by the mean
+    # of per-guide average precision instead of the pooled value. Left at None
+    # otherwise so every number already in this repo reproduces.
+    val_guide_ids = cell_ids[val] if args.select_macro else None
+    if args.select_macro:
+        print(
+            f"  selecting checkpoints on per-guide macro AP over "
+            f"{len(set(cell_ids[val].tolist()))} early-stop guides"
+        )
 
     # Stage one is loaded ONLY NOW, after the folds are known, so the held-out
     # guides can be excluded from it. Loading it earlier made that structurally
@@ -981,6 +991,7 @@ def cmd_deep(args) -> None:
             learning_rate=args.learning_rate,
             seed=args.seed,
             validation=(cell_g[val], cell_t[val], cell_y[val], 1.0),
+            validation_guides=val_guide_ids,
             eval_every=args.eval_every,
         )
         print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
@@ -1062,6 +1073,7 @@ def cmd_deep(args) -> None:
         learning_rate=args.learning_rate,
         seed=args.seed,
         validation=validation,
+        validation_guides=val_guide_ids,
     )
 
     # Optional third source for stage two. CrisprNet carries 13,987 positives
@@ -1133,6 +1145,7 @@ def cmd_deep(args) -> None:
             learning_rate=args.learning_rate * args.finetune_lr_scale,
             seed=args.seed,
             validation=validation,
+        validation_guides=val_guide_ids,
             eval_every=args.eval_every,
         )
     elif args.loss == "rank":
@@ -1181,6 +1194,7 @@ def cmd_deep(args) -> None:
             learning_rate=args.learning_rate * args.finetune_lr_scale,
             seed=args.seed,
             validation=validation,
+        validation_guides=val_guide_ids,
             eval_every=args.eval_every,
             weights=sample_weights,
         )
@@ -1196,6 +1210,7 @@ def cmd_deep(args) -> None:
             learning_rate=args.learning_rate * args.finetune_lr_scale,
             seed=args.seed,
             validation=validation,
+        validation_guides=val_guide_ids,
         )
     print(f"selected on held-out cellular guides: val AUPR {val_score:.4f}")
 
@@ -2029,6 +2044,20 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     dp.add_argument("--domain-steps", dest="domain_steps", type=int, default=200)
+    dp.add_argument(
+        "--select-macro",
+        dest="select_macro",
+        action="store_true",
+        help=(
+            "choose the restored checkpoint by the mean of per-guide average "
+            "precision over the early-stop guides, rather than by average "
+            "precision pooled over their rows. The benchmark is reported per "
+            "guide, so pooled selection optimises a different quantity: on the "
+            "36-guide held-out set a config that came first pooled came sixth "
+            "of fourteen per guide. Off by default, since turning it on changes "
+            "which weights every run ships"
+        ),
+    )
     dp.add_argument(
         "--crisprnet",
         default=None,

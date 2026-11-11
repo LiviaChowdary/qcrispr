@@ -287,6 +287,28 @@ def predict(model, guides, targets, device, batch_size: int = 8192) -> np.ndarra
     return out
 
 
+def _selection_score(labels, scores, guide_ids=None, min_positives=1):
+    """The quantity the best checkpoint is chosen by.
+
+    Pooled average precision when no guide ids are given, which is what every
+    trainer here did unconditionally. With ids, the per-guide mean instead.
+
+    Checkpoint selection is a measurement like any other, and it was being
+    taken with the wrong instrument: the benchmark is reported per guide while
+    the restored "best step" was the one that ranked best across guides. The
+    two are not the same objective, because a score offset that is constant
+    within a guide is free per guide and close to fatal pooled.
+
+    UNMEASURED at the time of writing. Reached only via --select-macro, which
+    is off by default, so every number already in this repo reproduces.
+    """
+    from .evaluate import average_precision, macro_average_precision
+
+    if guide_ids is None:
+        return average_precision(labels, scores)
+    return macro_average_precision(labels, scores, guide_ids, min_positives)
+
+
 def train(
     model,
     guides,
@@ -300,6 +322,7 @@ def train(
     pos_weight: float | None = None,
     seed: int = 0,
     validation: tuple | None = None,
+    validation_guides=None,
     log=print,
 ):
     """Train with BCE, reporting validation AUPR per epoch when given one.
@@ -353,7 +376,7 @@ def train(
         if validation is not None:
             v_guides, v_targets, v_labels = validation
             scores = predict(model, v_guides, v_targets, device)
-            score = average_precision(v_labels, scores)
+            score = _selection_score(v_labels, scores, validation_guides)
             message += f"  val AUPR {score:.4f}"
             if score > best_score:
                 best_score = score
@@ -458,6 +481,7 @@ def train_ranking(
     learning_rate: float = 1e-3,
     seed: int = 0,
     validation: tuple | None = None,
+    validation_guides=None,
     eval_every: int = 100,
     weights=None,
     log=print,
@@ -509,8 +533,10 @@ def train_ranking(
             running = 0.0
             if validation is not None:
                 v_guides, v_targets, v_labels = validation
-                score = average_precision(
-                    v_labels, predict(model, v_guides, v_targets, device)
+                score = _selection_score(
+                    v_labels,
+                    predict(model, v_guides, v_targets, device),
+                    validation_guides,
                 )
                 message += f"  val AUPR {score:.4f}"
                 if score > best_score:
@@ -665,6 +691,7 @@ def train_joint(
     learning_rate: float = 1e-3,
     seed: int = 0,
     validation: tuple | None = None,
+    validation_guides=None,
     eval_every: int = 100,
     log=print,
 ):
@@ -760,7 +787,7 @@ def train_joint(
                 scores = predict_joint(
                     model, v_guides, v_targets, v_marker, device
                 )
-                score = average_precision(v_labels, scores)
+                score = _selection_score(v_labels, scores, validation_guides)
                 message += f"  val AUPR {score:.4f}"
                 if score > best_score:
                     best_score = score
@@ -1053,6 +1080,7 @@ def train_graded(
     learning_rate: float = 1e-3,
     seed: int = 0,
     validation: tuple | None = None,
+    validation_guides=None,
     eval_every: int = 100,
     log=print,
 ):
@@ -1129,8 +1157,10 @@ def train_graded(
             running = 0.0
             if validation is not None:
                 v_guides, v_targets, v_labels = validation
-                score = average_precision(
-                    v_labels, predict(model, v_guides, v_targets, device)
+                score = _selection_score(
+                    v_labels,
+                    predict(model, v_guides, v_targets, device),
+                    validation_guides,
                 )
                 message += f"  val AUPR {score:.4f}"
                 if score > best_score:
