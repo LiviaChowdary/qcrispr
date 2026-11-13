@@ -142,6 +142,6 @@ def ap(y,s):
 for k in ("CFD","their ensemble"):
     aps=[ap(L[s],scores[k][s]) for s in groups if L[s].sum()>0 and L[s].sum()<s.sum()]
     print("  %-20s mean AP %.3f over %d groups" % (k, np.mean(aps), len(aps)))
-np.savez("magnitude_eval.npz", G=G, L=L, T=T, M=M,
+np.savez(os.path.join(PREDS, "magnitude_eval.npz"), G=G, L=L, T=T, M=M,
          **{("rho_"+k.replace(" ","_")): R[k] for k in R})
-print("\nsaved magnitude_eval.npz")
+print("\nsaved %s" % os.path.join(PREDS, "magnitude_eval.npz"))
