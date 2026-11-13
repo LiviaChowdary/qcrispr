@@ -1,10 +1,13 @@
-"""Run the three remaining published variants on Refined TrueOT.
+"""Run the four published variants on a benchmark (Refined TrueOT by default).
 
 Paper (Figure 4D, doi:10.1093/nar/gkae428) reports, on all 354,352 rows:
   TL-GRU-Reg       0.535   regression/c_3
   TL-GRU-Emb-Reg   0.527   regression/c_2
   TL-GRU-Class     0.522   classification/c_3
-  TL-GRU-Emb-Class 0.498   classification/c_2   (already measured 0.4976)
+  TL-GRU-Emb-Class 0.498   classification/c_2
+
+All four are listed so the published ensemble can be rebuilt on any benchmark
+QC_BENCH points at, not just the one c_2 was first measured on.
 
 Loading uses an allowlisting unpickler. All 20 pickles were disassembled first:
 the only globals are C_2, C_3 and Model_task, all in OT_deep_score_src.
@@ -84,7 +87,8 @@ def main():
 
     variants = [("regression", "c_3", "TL-GRU-Reg", 0.535),
                 ("regression", "c_2", "TL-GRU-Emb-Reg", 0.527),
-                ("classification", "c_3", "TL-GRU-Class", 0.522)]
+                ("classification", "c_3", "TL-GRU-Class", 0.522),
+                ("classification", "c_2", "TL-GRU-Emb-Class", 0.498)]
     # QC_VARIANTS="classification/c_3,regression/c_2" scores a subset, so the
     # variants can be split across processes instead of run end to end.
     want = os.environ.get("QC_VARIANTS")
