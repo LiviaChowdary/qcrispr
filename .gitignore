@@ -38,3 +38,9 @@ results/**/*.npz
 # Result tables are committed as the research record; prediction dumps are not.
 results/*.npz
 results/*.log
+
+# Derived arrays from restricted datasets must never be committed. The rules
+# above are path-scoped to data/ and results/, so a script run from the repo
+# root would drop its .npz here untracked AND unignored. Anchored to the root
+# only, so nested results/**/*.npz handling above is unaffected.
+/*.npz
